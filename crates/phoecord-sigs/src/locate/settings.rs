@@ -269,6 +269,19 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
 pub struct Section {
     pub func: usize,
     pub page_offset: usize,
+    /// Where the render finds `self`, the window and the context when it takes them in one
+    /// captures struct (Linux 2.0.101652) instead of as arguments.
+    pub captures: Option<RenderCaptures>,
+}
+
+/// The words of the settings render's captures struct, by their offsets in it: Linux 2.0.101652
+/// renders `(sret, u16, &captures)`, the captures holding `self`, a `&dyn` callback, the
+/// `&mut Window` and the `&mut Context` (whose first word is the `&mut App`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RenderCaptures {
+    pub this: usize,
+    pub window: usize,
+    pub cx: usize,
 }
 
 /// The one function that loads both the Privacy and Notifications pages'
@@ -296,37 +309,87 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
     let this = ix.isa.slot_arg(0).ok_or("no self register")?;
     // 2.0.100825 Linux spills `self` and reloads it before the read.
     let steps = func.flat_steps();
-    let mut page_offset = None;
-    flow::follow(
-        ix.isa,
-        &steps[..steps.len().min(HEAD)],
-        this,
-        |step, holds| {
-            match step.op {
-                // Build 2383 compares the byte in place.
-                Op::Load {
-                    base,
-                    offset,
-                    size: 1,
-                    ..
-                }
-                | Op::CmpMem {
-                    base,
-                    offset,
-                    size: 1,
-                    ..
-                } if page_offset.is_none() && holds(base) && (0x100..0x2000).contains(&offset) => {
-                    page_offset = usize::try_from(offset).ok();
-                }
-                _ => {}
-            }
-        },
-    );
-    let page_offset = page_offset.ok_or("settings section active page load not found")?;
+    let head = &steps[..steps.len().min(HEAD)];
+    if let Some(page_offset) = page_byte(ix, head, this) {
+        return Ok(Section {
+            func: func.start,
+            page_offset,
+            captures: None,
+        });
+    }
+    // Linux 2.0.101652 takes a `u16` second and its captures third: the render's state is the
+    // captures' first word (`mov r12, [rbx]` after `mov rbx, rdx`).
+    let outer = ix.isa.slot_arg(1).ok_or("no third argument register")?;
+    let mut loads = Vec::new();
+    flow::follow(ix.isa, head, outer, |step, holds| {
+        if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+        } = step.op
+            && holds(base)
+        {
+            loads.push((step.at, reg, offset));
+        }
+    });
+    let after = |at: usize| head.iter().position(|step| step.at == at).map(|i| i + 1);
+    let (page_offset, this) = loads
+        .iter()
+        .find_map(|&(at, reg, offset)| Some((page_byte(ix, &head[after(at)?..], reg)?, offset)))
+        .ok_or("settings section active page load not found")?;
+    // The context is the capture whose own first word is read next (the `&mut App`,
+    // `mov r14, [r13]`); the window is the word before it.
+    let cx = loads
+        .iter()
+        .find_map(|&(at, reg, offset)| {
+            let next = head.get(after(at)?)?;
+            matches!(next.op, Op::Load { base, offset: 0, size: 8, .. } if base == reg)
+                .then_some(offset)
+        })
+        .ok_or("settings render captures: no context read")?;
+    let window = cx - 8;
+    if !loads.iter().any(|&(_, _, offset)| offset == window) || this == cx || this == window {
+        return Err(format!(
+            "settings render captures: no window before the context at {cx:#x}"
+        ));
+    }
+    let word = |offset: isize| usize::try_from(offset).map_err(|err| err.to_string());
     Ok(Section {
         func: func.start,
         page_offset,
+        captures: Some(RenderCaptures {
+            this: word(this)?,
+            window: word(window)?,
+            cx: word(cx)?,
+        }),
     })
+}
+
+/// The first page byte `steps` read off `this` or a copy of it.
+fn page_byte(ix: &Index<'_>, steps: &[Step], this: Reg) -> Option<usize> {
+    let mut page_offset = None;
+    flow::follow(ix.isa, steps, this, |step, holds| {
+        match step.op {
+            // Build 2383 compares the byte in place.
+            Op::Load {
+                base,
+                offset,
+                size: 1,
+                ..
+            }
+            | Op::CmpMem {
+                base,
+                offset,
+                size: 1,
+                ..
+            } if page_offset.is_none() && holds(base) && (0x100..0x2000).contains(&offset) => {
+                page_offset = usize::try_from(offset).ok();
+            }
+            _ => {}
+        }
+    });
+    page_offset
 }
 
 /// The User Settings sidebar's entry list, which a mod's row joins.
@@ -427,7 +490,7 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
         // 2.0.101652 splits the push into a plain grow call with no entry argument, then a
         // separate, generic byte copy of the entry into the grown slot a few instructions
         // later: the same size-named helper the row builder and the context clone copy
-        // fields through.
+        // fields through (on Linux, `memcpy`).
         let inlined = direct
             .is_none()
             .then(|| {
@@ -435,7 +498,8 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
                     .iter()
                     .enumerate()
                     .find_map(|(off, step2)| {
-                        if !matches!(step2.op, Op::Call(_)) {
+                        // Linux calls libc's `memcpy` through its GOT slot, left unresolved.
+                        if !matches!(step2.op, Op::Call(_)) && !flow::calls(step2) {
                             return None;
                         }
                         let at2 = idx + 1 + off;
@@ -553,11 +617,16 @@ fn sidebar_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, Vec<Step>, usiz
 
 pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<SidebarRows> {
     let (sidebar, steps, row, push) = sidebar_render(ix)?;
-    let entry_size = ix
-        .func(push)?
-        .steps()
+    // Linux 2.0.101652 hands the growth its `additional` (1) and alignment (8) before the
+    // size, all as immediates: the size is the largest one set up for the first call.
+    let push_steps = ix.func(push)?.steps();
+    let first_call = push_steps
         .iter()
-        .find_map(|step| {
+        .position(|step| matches!(step.op, Op::Call(_)) || flow::calls(step))
+        .unwrap_or(push_steps.len());
+    let entry_size = push_steps[..first_call]
+        .iter()
+        .filter_map(|step| {
             // Windows arm64 prologues first store -2 into the frame's UnwindHelp slot. A newer
             // build (seen live, Canary 2.0.101441) no longer loads the entry's size into a
             // register at all -- it stores it straight to the stack as a `RawVec`-growth call's
@@ -573,6 +642,7 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
                 _ => None,
             }
         })
+        .max()
         .ok_or("sidebar entry push copies no fixed size")?;
     // Flattened, and on arm64 ELF builds the store may trail the address by a
     // few steps (an outlined stub's moves, or loads scheduled between).

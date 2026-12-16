@@ -274,6 +274,7 @@ pub struct SwitchRow {
 pub const LAYOUT_NAMES: &[&str] = &[
     "switch row layout",
     "settings page byte",
+    "settings captures",
     "text input size",
     "menu item size",
     "menu icon",
@@ -301,6 +302,10 @@ pub struct Layouts {
     pub switch_row: Found<SwitchRow>,
     /// The byte of the client state that holds the open settings page.
     pub settings_page_byte: Found<usize>,
+    /// Where the settings render takes `self`, the window and the context from: `None` as
+    /// arguments, `Some` from the captures struct in its third argument (Linux 2.0.101652).
+    #[serde(default = "not_decoded")]
+    pub settings_render_captures: Found<Option<locate::settings::RenderCaptures>>,
     /// `TextInput`'s size, which the settings search bar is built with.
     pub text_input_len: Found<usize>,
     /// One message menu entry record's size.
@@ -439,6 +444,7 @@ impl Layouts {
         Layouts {
             switch_row: Err(why.to_owned()),
             settings_page_byte: Err(why.to_owned()),
+            settings_render_captures: Err(why.to_owned()),
             text_input_len: Err(why.to_owned()),
             menu_item_size: Err(why.to_owned()),
             menu_push_grows: Err(why.to_owned()),
@@ -468,6 +474,7 @@ impl Layouts {
         Layouts {
             switch_row: switch_row(ix),
             settings_page_byte: locate::settings::settings_section(ix).map(|s| s.page_offset),
+            settings_render_captures: locate::settings::settings_section(ix).map(|s| s.captures),
             text_input_len: locate::fields::text_fields(ix).map(|f| f.layout.text_input_size),
             menu_item_size: menu.as_ref().map(|m| m.layout.size).map_err(Clone::clone),
             menu_push_grows: menu.as_ref().map(|m| m.push_grows).map_err(Clone::clone),
@@ -524,6 +531,13 @@ impl Layouts {
                     .map_err(Clone::clone),
             ),
             ("settings page byte", hex(&self.settings_page_byte)),
+            (
+                "settings captures",
+                self.settings_render_captures
+                    .as_ref()
+                    .map(|c| c.map_or_else(|| "none (arguments)".to_owned(), |c| format!("{c:x?}")))
+                    .map_err(Clone::clone),
+            ),
             ("text input size", hex(&self.text_input_len)),
             (
                 "menu item size",
