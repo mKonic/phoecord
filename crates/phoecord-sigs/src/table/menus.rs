@@ -92,6 +92,7 @@ pub fn build_call(ix: &Index<'_>, build: usize) -> Found<usize> {
     sites.sort_unstable();
     sites.dedup();
     let mut kept = Vec::new();
+    let mut not_read = Vec::new();
     for &site in &sites {
         let Some(func) = ix.function(site) else {
             continue;
@@ -128,6 +129,14 @@ pub fn build_call(ix: &Index<'_>, build: usize) -> Found<usize> {
         if !handed_on && !read_at_once {
             kept.push(site);
         }
+        if !read_at_once {
+            not_read.push(site);
+        }
+    }
+    // Linux 2.0.101652 hands the kept menu straight on, as the second argument of the call that
+    // wraps it (`rsi`): there the one caller that does not read the Vec's words at once is it.
+    if kept.is_empty() && not_read.len() == 1 {
+        kept = not_read;
     }
     crate::one(
         &format!(
@@ -239,7 +248,8 @@ pub struct RowsSteps {
 
 /// [`RowsSteps`] from the user and channel builders ([`locate::menu::menu_builders`]).
 ///
-/// - rows: the one callee of the builder, called once or twice (through a `jmp rel32` thunk),
+/// - rows: the one callee of the builder, called once or twice (through a `jmp rel32` thunk, or
+///   a `jmp [rip + slot]` one through the GOT on Linux),
 ///   that reads the length of the Vec it is handed (`mov reg, [rdx + 0x10]`) and names the record
 ///   size, making a fresh Vec of that many records (`0x1481d1b42` and `0x1471ec47d` on 2.0.101321,
 ///   `0x148d27b48` and `0x1478fa912` on 2.0.101652). `Vec::extend`, called once per section, and
@@ -273,6 +283,12 @@ fn rows_step(ix: &Index<'_>, builder: usize, item_size: usize) -> Found<usize> {
             .take_while(|insn| !insn.is_invalid())
             .collect::<Vec<_>>()
     };
+    // The Vec is the second argument: `rdx` on Windows, `rsi` on Linux (System V).
+    let vec_arg = if ix.isa == (crate::index::Isa::X86_64 { win64: false }) {
+        iced_x86::Register::RSI
+    } else {
+        iced_x86::Register::RDX
+    };
     let mut counts = std::collections::HashMap::<usize, usize>::new();
     for callee in ix.func(builder)?.calls() {
         *counts.entry(callee).or_default() += 1;
@@ -290,15 +306,23 @@ fn rows_step(ix: &Index<'_>, builder: usize, item_size: usize) -> Found<usize> {
                 {
                     usize::try_from(insn.near_branch64()).ok()?
                 }
+                // Linux: a `jmp [rip + slot]` thunk through the GOT.
+                Some(insn)
+                    if insn.mnemonic() == iced_x86::Mnemonic::Jmp
+                        && insn.is_ip_rel_memory_operand() =>
+                {
+                    let slot = usize::try_from(insn.ip_rel_memory_address()).ok()?;
+                    ix.image.read_usize(slot).filter(|&f| ix.image.is_code(f))?
+                }
                 _ => callee,
             };
             let head = decode(step);
-            // `mov reg, [rdx + 0x10]`: the length a fresh Vec is made for (the rows step after it
-            // multiplies it in place, `imul reg, [rdx + 0x10], size`).
+            // `mov reg, [rdx + 0x10]` (Linux: `rsi`): the length a fresh Vec is made for (the
+            // rows step after it multiplies it in place, `imul reg, [rdx + 0x10], size`).
             let reads_len = head.iter().take(READS_LEN).any(|insn| {
                 insn.mnemonic() == iced_x86::Mnemonic::Mov
                     && insn.op1_kind() == iced_x86::OpKind::Memory
-                    && insn.memory_base() == iced_x86::Register::RDX
+                    && insn.memory_base() == vec_arg
                     && insn.memory_displacement64() == 0x10
             });
             let names_size = head.iter().any(|insn| {
