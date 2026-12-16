@@ -4,6 +4,9 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- Linux (x86-64): the account area's panel stack hooks, so SpotifyControls' player card and CallTimer's time in the voice panel are drawn on Linux Phoenix too (before: `spotify player: off (no panel stack hook on this platform)`, and the call time only as the overlay). The hooks are the Windows ones, plain `extern "C"` passthroughs that System V passes the same way (the user panel render takes seven integer words on Stable 2.0.101652); they go into the hook set the Linux views are prepared in, as that set is held locked there.
 ### Fixed
 
 - Linux: plugin entries in Discord Phoenix's message, user and channel menus on Stable 2.0.101652 (#873), whose menu builders inline `Vec<MenuItem>::push`. `phoecord sigs` found no menu on Linux: the inlined push copies its record with libc's `memcpy` through the GOT, which the index leaves unresolved, so the record size came out as 1; the rows passes were looked for with the Vec in `rdx` (Windows' second argument, `rsi` on Linux) and the channel's is reached through a `jmp [rip + slot]` thunk; and the message menu's build call hands its menu straight on as the second argument. The loader's grow mode (task 2.4.34) now has System V entries for the rows passes and the message menu's build call, so Translate, RevealAllSpoilers, CopyUserURLs and the other menu entries show and run there (checked live on Linux Stable 2.0.101652).

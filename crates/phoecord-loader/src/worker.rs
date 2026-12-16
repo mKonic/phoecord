@@ -197,6 +197,8 @@ pub fn prepare_linux_views(
     base: usize,
 ) -> Vec<&'static str> {
     use crate::hooks::view_wrap::{self, ViewHooks};
+    #[cfg(target_arch = "x86_64")]
+    prepare_linux_panel_stack(set, scan, base, log);
     let mut hooks = ViewHooks::new();
     // Before the overlay and the modals: the picture is the innermost layer.
     background_surface(&mut hooks, scan, base, log);
@@ -4165,7 +4167,7 @@ pub fn call_timer_surface(
     }
     let elapsed: std::sync::Arc<dyn call_timer::Elapsed> =
         std::sync::Arc::new(Shared { call, enabled });
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     user_stack_surface(scan, base, builders, &elapsed, format, &out, log);
     let seen = elapsed.clone();
     // SAFETY: the functions are the client's own, and the hook goes on `PanelView`'s render only.
@@ -4187,18 +4189,73 @@ pub fn call_timer_surface(
 /// the call time ([`call_timer_surface`]) and the Spotify card ([`spotify_player_surface`]).
 /// `false`, with `loader.log` saying why, when they are not there; each surface then falls back
 /// or stays off.
-#[cfg(all(windows, target_arch = "x86_64"))]
+/// Whether the panel stack hooks are in: 0 not tried, 1 installed (on Linux: prepared in the set
+/// the views go in), 2 refused.
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+static PANEL_STACK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Linux: the panel stack hooks go into the set [`prepare_linux_views`] fills, which its caller
+/// holds locked (so [`user_stack_hooks`] cannot lock the global set there) and installs. Only when
+/// what draws there (the call time, the Spotify card) is switched on.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn prepare_linux_panel_stack(
+    set: &mut crate::hook::HookSet,
+    scan: &crate::hooks::found::Scan<'_>,
+    base: usize,
+    log: &Logger,
+) {
+    use phoecord_transport::config::{Config, Paths};
+    use std::sync::atomic::Ordering;
+    let config = Config::load(&Paths::resolve().config).unwrap_or_default();
+    if !crate::ui::spotify_player::wanted(&config)
+        && crate::ui::call_timer::wanted(&config).is_none()
+    {
+        return;
+    }
+    if crate::hooks::skip::skipped("call_timer_stack") {
+        PANEL_STACK.store(2, Ordering::Release);
+        return;
+    }
+    let placed = scan
+        .user_panel()
+        .map_err(|e| e.to_string())
+        .and_then(|found| {
+            // SAFETY: both addresses are the unique matches of their locators in this image.
+            unsafe {
+                crate::hooks::user_stack::prepare(
+                    set,
+                    base + found.rva as usize,
+                    base + found.target.wrap_rva as usize,
+                )
+            }
+            .map_err(|e| e.to_string())
+        });
+    match placed {
+        Ok(()) => {
+            log.log("panel stack: hooked");
+            PANEL_STACK.store(1, Ordering::Release);
+        }
+        Err(e) => {
+            log.log(&format!("panel stack: no hook ({e})"));
+            PANEL_STACK.store(2, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 fn user_stack_hooks(scan: &crate::hooks::found::Scan<'_>, base: usize, log: &Logger) -> bool {
-    use crate::hooks::user_stack;
-    use std::sync::atomic::{AtomicU8, Ordering};
-    // 0 not tried, 1 installed, 2 refused.
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Ordering::Acquire) {
+    use std::sync::atomic::Ordering;
+    match PANEL_STACK.load(Ordering::Acquire) {
         1 => return true,
         2 => return false,
         _ => {}
     }
+    if cfg!(target_os = "linux") {
+        // Prepared (or not) by `prepare_linux_panel_stack` before the surfaces ask.
+        return false;
+    }
     let ok = (|| {
+        use crate::hooks::user_stack;
         if crate::hooks::skip::skipped("call_timer_stack") {
             return false;
         }
@@ -4229,13 +4286,13 @@ fn user_stack_hooks(scan: &crate::hooks::found::Scan<'_>, base: usize, log: &Log
             }
         }
     })();
-    STATE.store(if ok { 1 } else { 2 }, Ordering::Release);
+    PANEL_STACK.store(if ok { 1 } else { 2 }, Ordering::Release);
     ok
 }
 
 /// The call time inside the user area's panel stack (Sunbird's way). Without the hooks, or when
 /// one is refused, the overlay of [`call_timer_surface`] stays the only place the time is drawn.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 fn user_stack_surface(
     scan: &crate::hooks::found::Scan<'_>,
     base: usize,
@@ -4264,7 +4321,7 @@ fn user_stack_surface(
 /// `[plugins.spotify_controls]` is enabled at start and the functions it draws with are found.
 /// The cover and the frame functions are optional: without them the card has no picture and the
 /// bar moves only when the panel is drawn anyway.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub fn spotify_player_surface(
     hooks: &mut crate::hooks::view_wrap::ViewHooks,
     scan: &crate::hooks::found::Scan<'_>,
@@ -4411,8 +4468,8 @@ pub fn spotify_player_surface(
 }
 
 /// Everywhere else the card has no panel stack hook to ride on (the structural hooks are
-/// Windows x64's, 3.4.4): it stays off.
-#[cfg(not(all(windows, target_arch = "x86_64")))]
+/// x86-64's, Windows and Linux): it stays off.
+#[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
 pub fn spotify_player_surface(
     _hooks: &mut crate::hooks::view_wrap::ViewHooks,
     _scan: &crate::hooks::found::Scan<'_>,
