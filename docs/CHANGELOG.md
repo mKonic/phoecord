@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: plugin entries in Discord Phoenix's message, user and channel menus on Stable 2.0.101652 (#873), whose menu builders inline `Vec<MenuItem>::push`. `phoecord sigs` found no menu on Linux: the inlined push copies its record with libc's `memcpy` through the GOT, which the index leaves unresolved, so the record size came out as 1; the rows passes were looked for with the Vec in `rdx` (Windows' second argument, `rsi` on Linux) and the channel's is reached through a `jmp [rip + slot]` thunk; and the message menu's build call hands its menu straight on as the second argument. The loader's grow mode (task 2.4.34) now has System V entries for the rows passes and the message menu's build call, so Translate, RevealAllSpoilers, CopyUserURLs and the other menu entries show and run there (checked live on Linux Stable 2.0.101652).
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
