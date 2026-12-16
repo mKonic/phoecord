@@ -141,6 +141,19 @@ pub fn literal(kind: SettingKind, set: Option<&toml::Value>, default: &Val) -> O
     }
 }
 
+/// [`wanted`] for the user's `config.toml` and the built-in plugins; `None` when the config
+/// cannot be read.
+pub fn configured() -> Option<(Vec<Ready>, Vec<String>)> {
+    use phoecord_transport::config::Paths;
+    let cfg = Config::load(&Paths::resolve().config).ok()?;
+    let manifests: Vec<Manifest> = phoecord_plugins::builtin()
+        .iter()
+        .filter(|p| !p.manifest().frames.is_empty())
+        .map(|p| p.manifest().clone())
+        .collect();
+    Some(wanted(&cfg, &manifests))
+}
+
 /// The scripts of the plugins that are on, ready to add, and why any other one was left out.
 pub fn wanted(cfg: &Config, manifests: &[Manifest]) -> (Vec<Ready>, Vec<String>) {
     let mut ready = Vec::new();

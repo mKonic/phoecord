@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- Linux: plugins' frame scripts (BetterYouTubeEmbeds' ad and blocked-embed fixes, FixSpotifyEmbeds' volume) now run in Discord Phoenix's embeds. Phoenix shows embeds in its own CEF, in a separate `--webview-cef-host` process whose traffic does not go through the proxy, and frame scripts were WebView2-only (Windows). In that process the loader now hooks CEF's browser creation and adds each script with DevTools `Page.addScriptToEvaluateOnNewDocument`, also in an embed's cross-site iframe (auto-attached, not paused, so Phoenix's own handling of the embed is unchanged).
+
 ### Fixed
 
 - Linux: the loader no longer runs again in the processes Phoenix starts from its own executable for something other than the client. Its CEF web view host (`discord-phoenix --webview-cef-host`) and its GStreamer Vulkan probe at every start (`/proc/self/exe --gst-vulkan-probe`) have no `--type=`, so the loader took each for the client: it loaded the plugin engine, installed the gateway observer, panel stack and modal hooks, started a worker, and reported to the proxy there too. It now stays out of them and of the host's and helper's probes.
