@@ -617,33 +617,36 @@ fn sidebar_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, Vec<Step>, usiz
 
 pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<SidebarRows> {
     let (sidebar, steps, row, push) = sidebar_render(ix)?;
-    // Linux 2.0.101652 hands the growth its `additional` (1) and alignment (8) before the
-    // size, all as immediates: the size is the largest one set up for the first call.
     let push_steps = ix.func(push)?.steps();
-    let first_call = push_steps
-        .iter()
-        .position(|step| matches!(step.op, Op::Call(_)) || flow::calls(step))
-        .unwrap_or(push_steps.len());
-    let entry_size = push_steps[..first_call]
-        .iter()
-        .filter_map(|step| {
-            // Windows arm64 prologues first store -2 into the frame's UnwindHelp slot. A newer
-            // build (seen live, Canary 2.0.101441) no longer loads the entry's size into a
-            // register at all -- it stores it straight to the stack as a `RawVec`-growth call's
-            // own argument (`mov qword ptr [rsp+20h], 0A8h` right before the call), so that store
-            // is checked too, not only a register load.
-            match step.op {
-                Op::Imm { value, .. } if value != u64::MAX - 1 => usize::try_from(value).ok(),
-                Op::Store {
-                    value: Value::Imm(value),
-                    size: 8,
-                    ..
-                } if value != u64::MAX - 1 => usize::try_from(value).ok(),
-                _ => None,
-            }
-        })
-        .max()
-        .ok_or("sidebar entry push copies no fixed size")?;
+    let fixed_size = |step: &Step| {
+        // Windows arm64 prologues first store -2 into the frame's UnwindHelp slot. A newer
+        // build (seen live, Canary 2.0.101441) no longer loads the entry's size into a
+        // register at all -- it stores it straight to the stack as a `RawVec`-growth call's
+        // own argument (`mov qword ptr [rsp+20h], 0A8h` right before the call), so that store
+        // is checked too, not only a register load.
+        match step.op {
+            Op::Imm { value, .. } if value != u64::MAX - 1 => usize::try_from(value).ok(),
+            Op::Store {
+                value: Value::Imm(value),
+                size: 8,
+                ..
+            } if value != u64::MAX - 1 => usize::try_from(value).ok(),
+            _ => None,
+        }
+    };
+    // Linux x86-64 2.0.101652 hands the growth its `additional` (1) and alignment (8) before the
+    // size, all as immediates: there the size is the largest one set up for the first call.
+    // Windows and macOS keep the first fixed size.
+    let entry_size = if ix.isa == (crate::index::Isa::X86_64 { win64: false }) {
+        let first_call = push_steps
+            .iter()
+            .position(|step| matches!(step.op, Op::Call(_)) || flow::calls(step))
+            .unwrap_or(push_steps.len());
+        push_steps[..first_call].iter().filter_map(fixed_size).max()
+    } else {
+        push_steps.iter().find_map(fixed_size)
+    }
+    .ok_or("sidebar entry push copies no fixed size")?;
     // Flattened, and on arm64 ELF builds the store may trail the address by a
     // few steps (an outlined stub's moves, or loads scheduled between).
     let row_steps = ix.func(row)?.flat_steps();

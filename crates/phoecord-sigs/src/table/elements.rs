@@ -1616,6 +1616,59 @@ const AT_ME: &[u8] = b"\xc0\x04/@me\x00";
 /// command's toggle, three calls down. The first in the image is the step, the second its twin
 /// (as in 0.1.0.2498's table). 2.0.101321 and 2.0.101329 have no such future: no loader of
 /// `"command"` reaches `reaction_add` within four calls there.
+///
+/// Windows Stable 2.0.101652 (task 2.4.34, issue #868) also misses both: unlike 2.0.101321 and
+/// 2.0.101329, this is not just a depth-limited search giving up early. Walking `reaction_add`'s
+/// callers backward to a fixed point (no new caller past depth 5) finds only the ordinary
+/// click-driven reaction futures (`locate::reactions::reaction_polls`'s and `burst_entry`'s own
+/// chain); no function anywhere in that closure loads `"command"` or anything resembling it. So
+/// on this build the composer step either does not reach `reaction_add` through any call this
+/// walk can see (dynamic dispatch, a vtable `poll`), or the feature's shape changed enough that
+/// `"command"` is the wrong anchor. Left missing rather than guessed at; the next pass needs the
+/// real binary in a disassembler, not another tweak to this search.
+///
+/// [`expand`] tried exactly the dynamic-dispatch half of that guess: a `call [reg + offset]`
+/// through a register [`flow::walk`] resolves to [`flow::Val::Addr`] (a `lea` of a static vtable
+/// loaded earlier in the function, the shape a boxed `dyn Future::poll` call stores) is an edge
+/// [`Func::calls`] drops — the decoder leaves it as [`Op::Other`] since it never resolves the
+/// target itself. Confirmed on 2.0.101652: of the 445 functions that load `"command"`, several
+/// hundred pass the size and direct-call filters, and with this edge added none of them, at the
+/// walk's own depth limit, reach `reaction_add` either directly or through a resolvable vtable
+/// call. That rules out "a vtable call this walk couldn't see" as the cause here — it agrees with
+/// the backward closure above that nothing in `"command"`'s reachable set touches `reaction_add`
+/// at all, static or dynamic. So the remaining half of the guess stands: `"command"` is the wrong
+/// anchor on this build, or the feature route no longer passes through any call this binary's
+/// code makes. Kept as a real improvement regardless (it is the correct edge for *some* future
+/// vtable-shaped miss), but it does not close this one; the next pass still needs a live run or a
+/// disassembler pass on the actual composer code, not another static anchor swap.
+fn expand(ix: &Index<'_>, start: usize) -> Vec<usize> {
+    let Ok(func) = ix.func(start) else {
+        return Vec::new();
+    };
+    let mut callees = func.calls();
+    #[cfg(desktop_locators)]
+    {
+        let steps = func.steps();
+        let regs = locate::regs_of(ix, &steps);
+        for (step, before) in steps.iter().zip(&regs) {
+            if matches!(step.op, Op::Other)
+                && matches!(
+                    step.native,
+                    crate::index::Native::X86(iced_x86::Mnemonic::Call)
+                )
+                && let Some((base, offset, _)) = locate::x86_memory(ix, step)
+                && let flow::Val::Addr(table) = before[usize::from(base)]
+                && let Some(slot) = table.checked_add_signed(offset)
+                && let Some(callee) = ix.image.read_usize(slot)
+                && ix.image.is_code(callee)
+            {
+                callees.push(callee);
+            }
+        }
+    }
+    callees
+}
+
 pub fn reaction_steps(ix: &Index<'_>, add: usize) -> Found<(usize, usize)> {
     const STEP: usize = 0x1000;
     const DEPTH: usize = 3;
@@ -1625,10 +1678,7 @@ pub fn reaction_steps(ix: &Index<'_>, add: usize) -> Found<(usize, usize)> {
         for _ in 0..DEPTH {
             let mut next = Vec::new();
             for start in frontier {
-                let Ok(func) = ix.func(start) else {
-                    continue;
-                };
-                for callee in func.calls() {
+                for callee in expand(ix, start) {
                     if callee == add {
                         return true;
                     }

@@ -20,6 +20,7 @@ use crate::hooks::ProcessMemory;
 #[cfg(windows)]
 use crate::hooks::abi::Memory;
 use crate::ui::context_menu::ITEM_MAX;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The client's `RawVec<MenuItem>::grow_one(vec)`, set once by `prepare`.
@@ -141,27 +142,53 @@ pub(super) extern "C" fn grow_push(vec: usize, item: *const u8) {
     }
 }
 
+/// Why [`insert_finished`] left a finished Vec as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Skip {
+    /// The menu has no grow-mode hook.
+    NotGrow,
+    /// A user menu Vec while no user builder ran since the last insert (another place's menu).
+    NoUserBuild,
+    /// The Vec's header is not readable.
+    Unreadable,
+    /// The Vec holds no anchor record.
+    NoAnchor,
+}
+
+impl Skip {
+    fn name(self) -> &'static str {
+        match self {
+            Skip::NotGrow => "no grow-mode hook",
+            Skip::NoUserBuild => "no user builder ran since the last menu (another place's Vec)",
+            Skip::Unreadable => "the Vec is not readable",
+            Skip::NoAnchor => "the Vec holds no anchor record",
+        }
+    }
+}
+
 /// Puts PhoeCord's records for `menu` into the finished `Vec<MenuItem>` at `vec`, right after the
 /// anchor: they are appended as copies of it (the same as at a push helper, [`super::append_from`])
 /// and then moved there. Nothing when the Vec holds no anchor or PhoeCord's records already.
-pub(super) fn insert_finished(state: &State, menu: &Menu, vec: usize) -> bool {
-    let Some(grow) = &menu.grow else { return false };
+pub(super) fn insert_finished(state: &State, menu: &Menu, vec: usize) -> Result<(), Skip> {
+    let Some(grow) = &menu.grow else {
+        return Err(Skip::NotGrow);
+    };
     // The user menu's ids are the ones its builder was entered with (`on_user`): a pass another
     // builder hands a Vec with the same anchor gets no entries, which would act on a stale user.
     if menu.kind == phoecord_core::MenuKind::User
         && !super::USER_PENDING.swap(false, Ordering::Relaxed)
     {
-        return false;
+        return Err(Skip::NoUserBuild);
     }
     let mem = ProcessMemory;
     let (Some(ptr), Some(len)) = (mem.word(vec + 8), mem.word(vec + 0x10)) else {
-        return false;
+        return Err(Skip::Unreadable);
     };
     let size = menu.shape.size;
     let Some(anchor) = anchor_index(&menu.shape, len, grow.anchor, |i, buf| {
         mem.read(ptr + i * size, buf)
     }) else {
-        return false;
+        return Err(Skip::NoAnchor);
     };
     super::append_from(state, menu, vec, Some(anchor));
     let after = mem.word(vec + 0x10).unwrap_or(len);
@@ -171,8 +198,138 @@ pub(super) fn insert_finished(state: &State, menu: &Menu, vec: usize) -> bool {
         // its last `n` records are the ones just appended, after the anchor at `anchor < len`.
         unsafe { move_after(vec, anchor, n, size) };
     }
-    true
+    Ok(())
 }
+
+/// The (menu, reason) pairs whose skip was logged ([`say_skip`]).
+static SKIPS_SAID: Mutex<Vec<(phoecord_core::MenuKind, Skip)>> = Mutex::new(Vec::new());
+
+/// Says once per menu and reason why a finished Vec got no PhoeCord entries, with what the Vec
+/// holds (the length, each record's element id, and for an anchor told by its handler, the
+/// handler vtables as RVAs), so a live check names the cause at once.
+fn say_skip(state: &State, menu: &Menu, vec: usize, why: Skip) {
+    let Ok(mut said) = SKIPS_SAID.try_lock() else {
+        return;
+    };
+    if said.contains(&(menu.kind, why)) {
+        return;
+    }
+    said.push((menu.kind, why));
+    drop(said);
+    let what = match why {
+        Skip::NoAnchor => describe_vec(menu, vec),
+        _ => String::new(),
+    };
+    let anchor = match menu.grow.as_ref().map(|g| g.anchor) {
+        Some(Anchor::Ids(ids)) => format!("anchor ids {ids:?}"),
+        Some(Anchor::Vtable(v)) => format!("anchor handler vtable {}", place(v)),
+        None => "no anchor".to_owned(),
+    };
+    (state.log)(&format!(
+        "context menu: {} menu: a finished Vec {vec:#x} got no PhoeCord entries: {} ({anchor}){what}",
+        menu.kind.name(),
+        why.name()
+    ));
+}
+
+/// The length of the Vec at `vec` and, per record, its element id (`-`: none) and its handler
+/// vtable (as a place in the client), for the line of [`say_skip`].
+fn describe_vec(menu: &Menu, vec: usize) -> String {
+    let mem = ProcessMemory;
+    let (Some(ptr), Some(len)) = (mem.word(vec + 8), mem.word(vec + 0x10)) else {
+        return "; the Vec is not readable".into();
+    };
+    let shape = &menu.shape;
+    let mut record = [0u8; ITEM_MAX];
+    let record = &mut record[..shape.size];
+    let mut ids = Vec::new();
+    let mut vtables: Vec<usize> = Vec::new();
+    for i in 0..len.min(40) {
+        if !mem.read(ptr + i * shape.size, record) {
+            ids.push("?".to_owned());
+            continue;
+        }
+        ids.push(shape.id_of(record).unwrap_or("-").to_owned());
+        if let Some((_, at)) = shape.handler {
+            let word = u64::from_le_bytes(record[at..at + 8].try_into().unwrap_or([0; 8])) as usize;
+            if word != 0 && !vtables.contains(&word) {
+                vtables.push(word);
+            }
+        }
+    }
+    let vtables: Vec<String> = vtables.into_iter().map(place).collect();
+    format!(
+        "; length {len}, ids [{}], handler vtables [{}]",
+        ids.join(" "),
+        vtables.join(" ")
+    )
+}
+
+/// `addr` as an RVA of the client's image (`rva 0x...`), or as an address outside it.
+pub(super) fn place(addr: usize) -> String {
+    match image_range() {
+        Some((base, len)) if addr >= base && addr < base + len => {
+            format!("rva {:#x}", addr - base)
+        }
+        _ => format!("{addr:#x} (outside the client's image)"),
+    }
+}
+
+/// The client exe's base and image size.
+#[cfg(windows)]
+fn image_range() -> Option<(usize, usize)> {
+    use std::sync::OnceLock;
+    static RANGE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *RANGE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        // SAFETY: a null module name returns the host exe's base, mapped for the life of the
+        // process.
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        if base == 0 {
+            return None;
+        }
+        let mem = ProcessMemory;
+        // `e_lfanew`, then `SizeOfImage` in the optional header (PE32+: +0x18 + 0x38).
+        let mut b = [0u8; 4];
+        if !mem.read(base + 0x3c, &mut b) {
+            return None;
+        }
+        let nt = base + u32::from_le_bytes(b) as usize;
+        if !mem.read(nt + 0x18 + 0x38, &mut b) {
+            return None;
+        }
+        Some((base, u32::from_le_bytes(b) as usize))
+    })
+}
+
+#[cfg(not(windows))]
+fn image_range() -> Option<(usize, usize)> {
+    None
+}
+
+/// The function `addr` is in, by the image's unwind table (Windows), as a place.
+#[cfg(windows)]
+fn function_of(addr: usize) -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+    let mut base = 0u64;
+    // SAFETY: a lookup in the loaded modules' function tables; `base` receives the module's base,
+    // no history table.
+    let entry = unsafe { RtlLookupFunctionEntry(addr as u64, &mut base, std::ptr::null_mut()) };
+    if entry.is_null() {
+        return "no function entry".into();
+    }
+    // SAFETY: a non-null result points at the module's `RUNTIME_FUNCTION` for `addr`.
+    let begin = unsafe { (*entry).BeginAddress } as usize;
+    place(base as usize + begin)
+}
+
+#[cfg(not(windows))]
+fn function_of(_addr: usize) -> String {
+    "function unknown".into()
+}
+
+/// Rows passes (by index) whose first call was logged.
+static ROWS_SAID: AtomicUsize = AtomicUsize::new(0);
 
 /// The rows pass `index` was entered with the finished `Vec<MenuItem>` at `vec`.
 extern "C" fn on_rows(index: usize, vec: usize) {
@@ -181,31 +338,120 @@ extern "C" fn on_rows(index: usize, vec: usize) {
         &state.log,
         || (),
         || {
+            let bit = 1 << index.min(usize::BITS as usize - 1);
+            if ROWS_SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                let menus: Vec<&str> = state
+                    .menus
+                    .iter()
+                    .filter(|m| m.grow.as_ref().and_then(|g| g.pass) == Some(index))
+                    .map(|m| m.kind.name())
+                    .collect();
+                (state.log)(&format!(
+                    "context menu: rows pass {index} ({}) first entered, Vec {vec:#x} of length {}",
+                    menus.join(", "),
+                    ProcessMemory
+                        .word(vec + 0x10)
+                        .map_or("?".to_owned(), |l| l.to_string())
+                ));
+            }
             for menu in &state.menus {
-                if menu.grow.as_ref().and_then(|g| g.pass) == Some(index)
-                    && insert_finished(state, menu, vec)
-                {
-                    return;
+                if menu.grow.as_ref().and_then(|g| g.pass) != Some(index) {
+                    continue;
+                }
+                match insert_finished(state, menu, vec) {
+                    Ok(()) => return,
+                    Err(why) => say_skip(state, menu, vec, why),
                 }
             }
         },
     );
 }
 
-/// The message menu's builder returned its `Vec<MenuItem>` in `out`.
-extern "C" fn on_built(out: usize) {
+/// The distinct places the message menu's builder returned to (its callers), logged once each.
+static BUILT_FROM: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// Whether `ret` is new among `seen` (taken into a free slot); `false` when seen or full.
+fn first_seen(seen: &[AtomicUsize], ret: usize) -> bool {
+    for slot in seen {
+        match slot.compare_exchange(0, ret, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(v) if v == ret => return false,
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+/// The message menu's builder returned its `Vec<MenuItem>` in `out`, to `ret` in its caller.
+extern "C" fn on_built(out: usize, ret: usize) {
     let Some(state) = STATE.get() else { return };
     state.breaker.guard(
         &state.log,
         || (),
         || {
+            if first_seen(&BUILT_FROM, ret) {
+                (state.log)(&format!(
+                    "context menu: message menu built, returned to {} (in {}), Vec of length {}",
+                    place(ret),
+                    function_of(ret),
+                    ProcessMemory
+                        .word(out + 0x10)
+                        .map_or("?".to_owned(), |l| l.to_string())
+                ));
+            }
             if let Some(menu) = state.menus.iter().find(|m| {
                 m.kind == phoecord_core::MenuKind::Message
                     && m.grow.as_ref().is_some_and(|g| g.pass.is_none())
-            }) {
-                insert_finished(state, menu, out);
+            }) && let Err(why) = insert_finished(state, menu, out)
+            {
+                say_skip(state, menu, out, why);
             }
         },
+    );
+}
+
+/// The client's `RawVec<MenuItem>::grow_one` original, behind the trace detour ([`grow_trace_entry`]).
+pub(super) static GROW_TRACE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The distinct callers of the grow seen ([`on_grow`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+static GROWN_FROM: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+
+/// A diagnostic: every menu builder of a grow-mode build calls `RawVec<MenuItem>::grow_one` at its
+/// first push (an empty Vec is full), so the functions it is called from are the builders that
+/// really run on a right click; each is logged once, with where it is. Windows only.
+#[cfg_attr(not(windows), allow(dead_code))]
+extern "C" fn on_grow(ret: usize) {
+    let Some(state) = STATE.get() else { return };
+    state.breaker.guard(
+        &state.log,
+        || (),
+        || {
+            if first_seen(&GROWN_FROM, ret) {
+                (state.log)(&format!(
+                    "context menu: a menu Vec grows from {} (in {})",
+                    place(ret),
+                    function_of(ret)
+                ));
+            }
+        },
+    );
+}
+
+/// The trace detour on `RawVec<MenuItem>::grow_one(vec)`: [`on_grow`] with the return address,
+/// then the grow with `rcx` as it came. Alignment: one push and `0x20`.
+#[cfg(windows)]
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn grow_trace_entry() {
+    std::arch::naked_asm!(
+        "push rcx",
+        "sub rsp, 0x20",
+        "mov rcx, [rsp + 0x28]",
+        "call {hook}",
+        "add rsp, 0x20",
+        "pop rcx",
+        "jmp qword ptr [rip + {original}]",
+        hook = sym on_grow,
+        original = sym GROW_TRACE_ORIGINAL,
     );
 }
 
@@ -242,46 +488,15 @@ rows_slot!(rows_entry_0, ROWS_ORIGINAL_0, "0");
 rows_slot!(rows_entry_1, ROWS_ORIGINAL_1, "1");
 
 /// Linux (System V): the rows pass takes `(out, &Vec)`, so the Vec is in `rsi`, which
-/// [`on_rows`] takes as it comes; `rdi`..`r9` and `xmm0`..`xmm7` are kept around the hook. Six
-/// pushes and `0x88` keep the stack aligned.
+/// [`on_rows`] takes as it comes; `rdi`..`r9` and `xmm0`..`xmm7` are kept around the hook
+/// (`sysv_saved!`).
 #[cfg(target_os = "linux")]
 macro_rules! rows_slot {
     ($entry:ident, $original:ident, $index:literal) => {
         #[unsafe(naked)]
         pub(super) unsafe extern "C" fn $entry() {
             std::arch::naked_asm!(
-                "push rdi",
-                "push rsi",
-                "push rdx",
-                "push rcx",
-                "push r8",
-                "push r9",
-                "sub rsp, 0x88",
-                "movdqu [rsp], xmm0",
-                "movdqu [rsp + 0x10], xmm1",
-                "movdqu [rsp + 0x20], xmm2",
-                "movdqu [rsp + 0x30], xmm3",
-                "movdqu [rsp + 0x40], xmm4",
-                "movdqu [rsp + 0x50], xmm5",
-                "movdqu [rsp + 0x60], xmm6",
-                "movdqu [rsp + 0x70], xmm7",
-                concat!("mov edi, ", $index),
-                "call {hook}",
-                "movdqu xmm0, [rsp]",
-                "movdqu xmm1, [rsp + 0x10]",
-                "movdqu xmm2, [rsp + 0x20]",
-                "movdqu xmm3, [rsp + 0x30]",
-                "movdqu xmm4, [rsp + 0x40]",
-                "movdqu xmm5, [rsp + 0x50]",
-                "movdqu xmm6, [rsp + 0x60]",
-                "movdqu xmm7, [rsp + 0x70]",
-                "add rsp, 0x88",
-                "pop r9",
-                "pop r8",
-                "pop rcx",
-                "pop rdx",
-                "pop rsi",
-                "pop rdi",
+                sysv_saved!($index; "{hook}"),
                 "jmp qword ptr [rip + {original}]",
                 hook = sym on_rows,
                 original = sym $original,
@@ -290,9 +505,9 @@ macro_rules! rows_slot {
     };
 }
 #[cfg(target_os = "linux")]
-rows_slot!(rows_entry_0, ROWS_ORIGINAL_0, "0");
+rows_slot!(rows_entry_0, ROWS_ORIGINAL_0, "mov edi, 0");
 #[cfg(target_os = "linux")]
-rows_slot!(rows_entry_1, ROWS_ORIGINAL_1, "1");
+rows_slot!(rows_entry_1, ROWS_ORIGINAL_1, "mov edi, 1");
 
 /// Grow mode has no arm64 entries yet: `prepare` refuses its targets on macOS.
 #[cfg(target_os = "macos")]
@@ -301,6 +516,9 @@ pub(super) unsafe extern "C" fn rows_entry_0() {}
 pub(super) unsafe extern "C" fn rows_entry_1() {}
 #[cfg(target_os = "macos")]
 pub(super) unsafe extern "C" fn build_entry_after() {}
+/// The grow trace is Windows only (it names places by the unwind table).
+#[cfg(not(windows))]
+pub(super) unsafe extern "C" fn grow_trace_entry() {}
 
 /// The detour entry and original of rows pass `i`.
 pub(super) fn rows_slot(i: usize) -> Option<(unsafe extern "C" fn(), &'static AtomicUsize)> {
@@ -311,11 +529,14 @@ pub(super) fn rows_slot(i: usize) -> Option<(unsafe extern "C" fn(), &'static At
     }
 }
 
-/// Where the patched message menu build call lands on a grow-mode build (through the stub): reads
+/// The detour on the message menu's builder on a grow-mode build (its entry, so every caller of
+/// the builder goes through it: on 2.0.101652 the call the locator names showed no sign of running
+/// on a right click, so the hook is no longer on one of the builder's two call sites): reads
 /// the ids from the build context as [`super::build_entry`] does, then calls the builder itself
 /// with the four argument registers and eight stack arguments as they came (2.0.101652's builder
 /// takes three on the stack), then [`on_built`] with its return slot, and returns that slot as the
-/// builder does. `rbx`, `rsi`, `rdi` and `r12` (callee-saved) keep the arguments across the calls.
+/// builder does ([`on_built`] also gets the caller's return address, at `[rsp + 0x88]` then).
+/// `rbx`, `rsi`, `rdi` and `r12` (callee-saved) keep the arguments across the calls.
 /// Alignment: four pushes and `0x68`; the caller's stack arguments start at `[rsp + 0xb0]` (0x68,
 /// four pushes, the return address and the caller's home area).
 #[cfg(windows)]
@@ -356,6 +577,7 @@ pub(super) unsafe extern "C" fn build_entry_after() {
         "mov r9, r12",
         "call qword ptr [rip + {builder}]",
         "mov rcx, rbx",
+        "mov rdx, [rsp + 0x88]",
         "call {hook}",
         "mov rax, rbx",
         "add rsp, 0x68",
@@ -370,51 +592,20 @@ pub(super) unsafe extern "C" fn build_entry_after() {
     );
 }
 
-/// Linux (System V): where the patched message menu build call lands on a grow-mode build. The
+/// Linux (System V): the detour on the message menu's builder on a grow-mode build. The
 /// builder takes its return slot in `rdi`, the context in `rsi` and the weak pair in `rdx` (and a
 /// float in `xmm0`), so [`super::on_build`] reads the ids from `rsi` and `rdx` with every argument
 /// register kept; then the builder runs with them as they came and eight stack words copied from
 /// the caller's (2.0.101652's builder reads none, older ones one), then [`on_built`] with the
-/// return slot, which goes back in `rax` as the builder does. `rbx` (callee-saved) keeps the slot.
+/// return slot and the caller's return address (`[rsp + 0x48]` then), and the slot goes back in
+/// `rax` as the builder does. `rbx` (callee-saved) keeps the slot.
 /// Alignment: the save block sits on the entry's alignment (six pushes and `0x88`), the rest on
 /// one push and `0x40`; the caller's stack words then start at `[rsp + 0x50]`.
 #[cfg(target_os = "linux")]
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn build_entry_after() {
     std::arch::naked_asm!(
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push rcx",
-        "push r8",
-        "push r9",
-        "sub rsp, 0x88",
-        "movdqu [rsp], xmm0",
-        "movdqu [rsp + 0x10], xmm1",
-        "movdqu [rsp + 0x20], xmm2",
-        "movdqu [rsp + 0x30], xmm3",
-        "movdqu [rsp + 0x40], xmm4",
-        "movdqu [rsp + 0x50], xmm5",
-        "movdqu [rsp + 0x60], xmm6",
-        "movdqu [rsp + 0x70], xmm7",
-        "mov rdi, rsi",
-        "mov rsi, rdx",
-        "call {ids}",
-        "movdqu xmm0, [rsp]",
-        "movdqu xmm1, [rsp + 0x10]",
-        "movdqu xmm2, [rsp + 0x20]",
-        "movdqu xmm3, [rsp + 0x30]",
-        "movdqu xmm4, [rsp + 0x40]",
-        "movdqu xmm5, [rsp + 0x50]",
-        "movdqu xmm6, [rsp + 0x60]",
-        "movdqu xmm7, [rsp + 0x70]",
-        "add rsp, 0x88",
-        "pop r9",
-        "pop r8",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
+        sysv_saved!("mov rdi, rsi", "mov rsi, rdx"; "{ids}"),
         "push rbx",
         "sub rsp, 0x40",
         "mov rbx, rdi",
@@ -436,6 +627,7 @@ pub(super) unsafe extern "C" fn build_entry_after() {
         "mov [rsp + 0x38], rax",
         "call qword ptr [rip + {builder}]",
         "mov rdi, rbx",
+        "mov rsi, [rsp + 0x48]",
         "call {hook}",
         "mov rax, rbx",
         "add rsp, 0x40",
@@ -540,6 +732,16 @@ mod tests {
             .iter()
             .map(|r| shape().id_of(r).unwrap_or("-").to_owned())
             .collect()
+    }
+
+    #[test]
+    fn each_caller_is_new_once_and_the_list_stops_when_full() {
+        let seen: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+        assert!(first_seen(&seen, 0x10));
+        assert!(!first_seen(&seen, 0x10));
+        assert!(first_seen(&seen, 0x20));
+        assert!(!first_seen(&seen, 0x30), "full: not said");
+        assert!(!first_seen(&seen, 0x20));
     }
 
     #[test]

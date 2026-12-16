@@ -110,7 +110,7 @@ impl<M: Memory + Send + Sync + 'static> BackgroundClient for WrapClient<M> {
         };
         // SAFETY: the contract of `new`: this is the root view's render that just returned, on
         // the UI thread; the picture is used once, right here.
-        let Some(image) = (unsafe { images.served_image(url, Size::Fill) }) else {
+        let Some(image) = (unsafe { images.served_image_at(url, Size::Fill, call.cx) }) else {
             return self.refuse("not a URL of the loader's own server");
         };
         // SAFETY: as above.

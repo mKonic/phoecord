@@ -488,8 +488,8 @@ fn image_len(header: usize) -> Result<usize, String> {
 }
 
 /// The on-screen hooks of macOS: prepared first, then installed in one window with the other
-/// threads held. So far the overlay's view wrap and the settings section (P.89). Whether any went
-/// in.
+/// threads held. So far the overlay's view wrap, the theme, the settings section and the context
+/// menus (P.89). Whether any went in.
 fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_end: usize) -> bool {
     let Ok(mut set) = crate::hook::global().lock() else {
         log.log("UI hooks: off (hook set poisoned)");
@@ -503,7 +503,12 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
     } else {
         crate::worker::prepare_macos_settings(log, &mut set, scan, base, image_end)
     };
-    if views.is_empty() && settings.is_none() && theme.is_none() {
+    let menus = if crate::hooks::skip::skipped("menus") {
+        None
+    } else {
+        crate::worker::prepare_unix_menus(log, &mut set, scan, base)
+    };
+    if views.is_empty() && settings.is_none() && theme.is_none() && menus.is_none() {
         log.log("UI hooks: none went in; the client runs untouched");
         return false;
     }
@@ -519,11 +524,17 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize, image_en
             }
             if let Some((line, path, config, theme)) = theme {
                 log.log(&line);
+                crate::worker::apply_background(&theme, log);
                 crate::worker::watch_theme(path, config, theme);
             }
             if let Some(settings) = settings {
                 log.log("settings page: hooked (render, title; the sidebar's list call next)");
                 crate::worker::start_macos_settings(log, settings);
+            }
+            if let Some(names) = menus {
+                log.log(&format!(
+                    "context menu: hooked ({names}); plugin entries show there"
+                ));
             }
             true
         }

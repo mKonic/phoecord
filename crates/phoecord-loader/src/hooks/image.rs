@@ -45,7 +45,30 @@ pub struct Images {
     pub new: NewFn,
     /// `into_any_element(out, image)`.
     pub into_any: Two,
+    /// GPUI's `img(&str)` in place of the client's own image element, where that is not located
+    /// (arm64): it takes the URL and loads it through the client's HTTP client.
+    pub img: Option<ImgPicture>,
 }
+
+/// GPUI's `Img` builders, as functions of this process, called the x86-64 way
+/// (`returns_through_slot`).
+#[derive(Clone, Copy)]
+pub struct ImgPicture {
+    /// `img(out, ptr, len, cx)`.
+    pub new: unsafe extern "C-unwind" fn(usize, usize, usize, usize),
+    /// `Img::into_any_element(out, img)`.
+    pub into_any: Two,
+    /// `Img`'s size; at most [`IMG_ROOM`].
+    pub size: usize,
+    /// Where `Img` keeps its boxed `StyleRefinement`.
+    pub style_box: usize,
+}
+
+/// Room for an `Img`.
+pub const IMG_ROOM: usize = 0x1000;
+
+#[repr(C, align(16))]
+struct ImgSlot([u8; IMG_ROOM]);
 
 /// How big a picture is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +87,46 @@ pub struct Image {
     /// The asked size is on it. `false`: the element's size was not unset, so it was left as
     /// the client made it.
     pub sized: bool,
+}
+
+impl ImgPicture {
+    /// The picture at `url`, `size` big.
+    ///
+    /// # Safety
+    /// As [`Images::image`]; the functions are the client's `Img` builders.
+    unsafe fn build(&self, url: &str, size: Size, cx: usize) -> Option<Image> {
+        use crate::hooks::style::{Length, Style, write};
+        if self.size > IMG_ROOM || self.style_box + 8 > self.size || cx == 0 {
+            return None;
+        }
+        let (width, height) = match size {
+            Size::Fill => (Length::Fraction(1.0), Length::Fraction(1.0)),
+            Size::Pixels { width, height } => (Length::Px(width), Length::Px(height)),
+        };
+        let mut img = Box::new(ImgSlot([0; IMG_ROOM]));
+        let at = img.0.as_mut_ptr() as usize;
+        let mut out = [0usize; ANY_ELEMENT_WORDS];
+        // SAFETY: the caller's contract; the `Img` is moved once, and its boxed style (made by
+        // `img`) is written before it becomes an element.
+        unsafe {
+            (self.new)(at, url.as_ptr() as usize, url.len(), cx);
+            let boxed = *((at + self.style_box) as *const usize);
+            if boxed < 0x10000 {
+                return None;
+            }
+            let style = Style {
+                width: Some(width),
+                height: Some(height),
+                ..Style::default()
+            };
+            write(boxed as *mut u8, &style);
+            (self.into_any)(out.as_mut_ptr() as usize, at);
+        }
+        Some(Image {
+            element: Child::Ready(out),
+            sized: true,
+        })
+    }
 }
 
 /// The element's buffer: [`IMAGE_SIZE`] bytes, aligned as the element.
@@ -93,7 +156,23 @@ impl Images {
                 source: std::mem::transmute::<usize, SourceFn>(source),
                 new: std::mem::transmute::<usize, NewFn>(new),
                 into_any: std::mem::transmute::<usize, Two>(into_any),
+                img: None,
             }
+        }
+    }
+
+    /// Builders made of `img` alone: the client's image element is not used.
+    pub fn from_img(img: ImgPicture) -> Images {
+        unsafe extern "C-unwind" fn no_source(_: usize, _: usize) -> usize {
+            0
+        }
+        unsafe extern "C-unwind" fn no_new(_: usize, _: usize, _: usize, _: usize) {}
+        unsafe extern "C-unwind" fn no_any(_: usize, _: usize) {}
+        Images {
+            source: no_source,
+            new: no_new,
+            into_any: no_any,
+            img: Some(img),
         }
     }
 
@@ -117,8 +196,21 @@ impl Images {
     /// # Safety
     /// As [`Images::image`].
     pub unsafe fn served_image(&self, url: &str, size: Size) -> Option<Image> {
+        // SAFETY: forwarded.
+        unsafe { self.served_image_at(url, size, 0) }
+    }
+
+    /// [`Images::served_image`] with the app (`cx`) `img` takes after the URL.
+    ///
+    /// # Safety
+    /// As [`Images::image`]; `cx` is the client's `&mut App` of this draw.
+    pub unsafe fn served_image_at(&self, url: &str, size: Size, cx: usize) -> Option<Image> {
         if !crate::theme::serve::is_served_url(url) {
             return None;
+        }
+        if let Some(img) = self.img {
+            // SAFETY: forwarded.
+            return unsafe { img.build(url, size, cx) };
         }
         // SAFETY: forwarded.
         unsafe { self.build(url, size) }
@@ -247,6 +339,7 @@ pub(crate) mod stand_in {
         source,
         new,
         into_any,
+        img: None,
     };
 }
 

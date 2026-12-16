@@ -121,6 +121,27 @@ export const OTHERS: Text = {
 };
 export const CONTRIBUTORS = "https://github.com/Nanda070/phoecord/graphs/contributors";
 
+/**
+ * People credited by hand in "everyone else", with what they did: a note shown on their card, and
+ * a card of their own when GitHub's list has no commit of theirs (a PR closed as a duplicate).
+ */
+export const NOTED: { login: string; note: Text }[] = [
+  {
+    login: "mKonic",
+    note: {
+      en: "Linux port: menus, settings, clipboard, frame scripts, MentionAvatars and more (#929-#947)",
+      ru: "Порт на Linux: меню, настройки, буфер обмена, фрейм-скрипты, MentionAvatars и другое (#929-#947)",
+    },
+  },
+  {
+    login: "VitzS7",
+    note: {
+      en: "Linux 2.0.101652 menus and settings (#948)",
+      ru: "Меню и настройки на Linux 2.0.101652 (#948)",
+    },
+  },
+];
+
 export const HELPED: Record<Lang, string[]> = {
   en: [
     "coffee (industrial amounts)",

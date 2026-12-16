@@ -222,7 +222,7 @@ Source: `docs/phase-2/ai/ledger.md`, decisions: 150.
 
 ## Phase 2 plugins
 
-Source: `docs/phase-2-plugins/ai/ledger.md`, decisions: 37.
+Source: `docs/phase-2-plugins/ai/ledger.md`, decisions: 39.
 
 - Ruling: the plugins written from scratch get their own plan, `docs/phase-2-plugins/`, one task per plugin; the plugins of Phase 3's stage 3.2 (3.2.1–3.2.6, the ones not done or ported) move here; the rest of 2.4.16 and 2.4.24 moves here too (owner Nanda, 2026-12-07, "все плагины что остались -- удаляем из phase2 и делаем план Phase2-plugins и переносим туда ... если в phase3 есть плагины то перенеси их тоже в phase2-plugins" (translated: "all the plugins that are left: remove them from phase2, make a plan Phase2-plugins and move them there ... if phase3 has plugins, move them to phase2-plugins too")) — why: one place for the plugin work, apart from the ported plugins — risk: none
 - Ruling: the v1.0 tasks of this plan are assigned by surface: ken the profile and Friends (P.1–P.4), meeeooooowwwwwww the message rows, chat input and the rail and DM list (P.5–P.8, P.10, P.14), jinjer media (P.15–P.16), ctyzc menus, windows and settings pages (P.17–P.23), buslan voice (P.24–P.25); the `1.x` tasks are not assigned yet (owner Nanda, 2026-12-07, "все распределение подтверждаю" (translated: "I confirm the whole assignment")) — why: each developer takes the surface he already hooked — risk: meeeooooowwwwwww also has 2.4.15 and 2.4.25, buslan said his own project leaves him little time
@@ -261,6 +261,8 @@ Source: `docs/phase-2-plugins/ai/ledger.md`, decisions: 37.
 - Ruling: P.28 BetterUploadButton, P.34 GreetStickerPicker and P.44 StickerPaste go to jinjer, P.71 SecretRingToneEnabler and P.72 SoundboardToVoice to buslan, all 1.x (owner Nanda, 2026-12-15, "назначь 3 задачи на jinjer … еще 2 задачи на buslan") — why: the owner hands out the open plugins — risk: none; ibryew gets tasks in a later PR
 - Ruling: P.37 NoMaskedUrlPaste, P.38 NoMiddleClickPaste and P.39 NoServerEmojis go to the new developer ibryew, all 1.x (owner Nanda, 2026-12-15, "Да, пости" (to the proposed P.37, P.38, P.39)) — why: the owner hands the chat input plugins to the new developer — risk: none
 - Ruling: P.35 IrcColors, P.45 SuperReactionTweaks and P.64 NoSystemBadge go to meeeooooowwwwwww, all 1.x (owner Nanda, 2026-12-15, "P.35, P.45, P.64") — why: Pinky asked for tasks and they sit in his area (message rows, reactions, DM list) — risk: none
+- Ruling: P.64 NoSystemBadge is closed (owner Nanda, 2026-12-16, "closed") — why: checked live after #949, the badge is gone — risk: none
+- Ruling: P.89 macOS UI (ctyzc) is closed (owner Nanda, 2026-12-16, "closed") — why: the UI layer and its follow-ups are merged (#884, #887, #893, #894, #896, #901, #903, #925, #926, #927) — risk: plugins with other x86-64-only locators stay off on macOS until ported
 
 ## Phase 3. After v1.0
 

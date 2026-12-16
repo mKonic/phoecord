@@ -37,7 +37,7 @@ const MIN_ANY_SITES: usize = 1;
 const MAX_PATH: usize = 200;
 
 /// GPUI's `Img` element builders.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImgBuilders {
     /// `img(&str)`: `(out, ptr, len) -> Img`.
     pub new: usize,

@@ -16,8 +16,20 @@ use super::elements::selector::{Level, Target};
 const MIDNIGHT_TOML: &str = include_str!("../../../../themes/midnight.toml");
 const PATHS: &str = include_str!("midnight/element-paths.txt");
 
-/// One recorded name as a level of a path.
+/// One recorded name as a level of a path. The recorder writes a container without an ID as
+/// `div`, or `div:nth-child(n)` where it knows the place (the count is not recorded, so it is
+/// taken as `n`: `:nth-last-child` is not held to it).
 fn level(name: &str) -> Level<'_> {
+    let nth = name
+        .strip_prefix("div:nth-child(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|n| n.parse::<u32>().ok());
+    if let Some(n) = nth {
+        return Level {
+            place: Some((n, n)),
+            ..Level::EMPTY
+        };
+    }
     match name {
         "div" => Level::EMPTY,
         _ => Level {

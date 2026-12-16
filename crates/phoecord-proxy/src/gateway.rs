@@ -134,7 +134,6 @@ where
     Ok(())
 }
 
-/// Time since `at`, and move `at` to now.
 /// What goes to the client for one dispatch: `None` for the frame as it came, else the payloads
 /// to encode. The plugins' local payloads (`Host::emit_dispatch`) follow the frame, and go even
 /// when the chain dropped it: a plugin that swallows a frame it asked for (ServerInfo's member
@@ -149,6 +148,7 @@ fn to_client(drop: bool, reencode: bool, payload: Val, extra: Vec<Val>) -> Optio
     }
 }
 
+/// Time since `at`, and move `at` to now.
 fn lap(at: &mut Instant) -> Duration {
     let now = Instant::now();
     let d = now - *at;

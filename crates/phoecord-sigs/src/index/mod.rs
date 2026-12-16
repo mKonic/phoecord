@@ -1042,19 +1042,32 @@ impl<'ix> Func<'ix> {
     /// macOS setters open with a 7-instruction stub saving their arguments.
     #[must_use]
     pub fn flat_steps(&self) -> Vec<Step> {
+        self.flat_returns()
+            .into_iter()
+            .map(|(step, _)| step)
+            .collect()
+    }
+
+    /// [`Func::flat_steps`], each with the address a call it makes returns to:
+    /// the instruction after it, or for a step of an outlined stub, the
+    /// instruction after this function's call of the stub (a stub's `b T` is a
+    /// call of `T` that returns there).
+    #[must_use]
+    pub fn flat_returns(&self) -> Vec<(Step, usize)> {
         const MOST: usize = 12;
         let mut flat = Vec::new();
         for step in self.steps() {
+            let after = step.at + usize::from(step.len);
             let (target, called) = match step.op {
                 Op::Call(target) => (target, true),
                 Op::Jump(target) if !(self.start..self.end).contains(&target) => (target, false),
                 _ => {
-                    flat.push(step);
+                    flat.push((step, after));
                     continue;
                 }
             };
             let Some(mut stub) = self.ix.outlined(target, MOST) else {
-                flat.push(step);
+                flat.push((step, after));
                 continue;
             };
             if let Some(last) = stub.last_mut() {
@@ -1070,7 +1083,7 @@ impl<'ix> Func<'ix> {
                     }
                 }
             }
-            flat.extend(stub);
+            flat.extend(stub.into_iter().map(|inner| (inner, after)));
         }
         flat
     }

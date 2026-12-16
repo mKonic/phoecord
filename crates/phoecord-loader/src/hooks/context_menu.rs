@@ -56,6 +56,31 @@ use std::time::Duration;
 pub use super::menu_sink::{Item, MenuSink};
 pub use grow::Anchor;
 
+/// Saves the System V argument registers (`rdi`..`r9`, `xmm0`..`xmm7`) around a call of `$hook`
+/// with `$setup` moving its arguments in, then leaves the registers as they came. Six pushes and
+/// `0x88` keep the stack aligned. Defined before `grow`, whose Linux entries use it too.
+#[cfg(target_os = "linux")]
+macro_rules! sysv_saved {
+    ($($setup:literal),*; $hook:literal) => {
+        concat!(
+            "push rdi\n", "push rsi\n", "push rdx\n", "push rcx\n", "push r8\n", "push r9\n",
+            "sub rsp, 0x88\n",
+            "movdqu [rsp], xmm0\n", "movdqu [rsp + 0x10], xmm1\n",
+            "movdqu [rsp + 0x20], xmm2\n", "movdqu [rsp + 0x30], xmm3\n",
+            "movdqu [rsp + 0x40], xmm4\n", "movdqu [rsp + 0x50], xmm5\n",
+            "movdqu [rsp + 0x60], xmm6\n", "movdqu [rsp + 0x70], xmm7\n",
+            $($setup, "\n",)*
+            "call ", $hook, "\n",
+            "movdqu xmm0, [rsp]\n", "movdqu xmm1, [rsp + 0x10]\n",
+            "movdqu xmm2, [rsp + 0x20]\n", "movdqu xmm3, [rsp + 0x30]\n",
+            "movdqu xmm4, [rsp + 0x40]\n", "movdqu xmm5, [rsp + 0x50]\n",
+            "movdqu xmm6, [rsp + 0x60]\n", "movdqu xmm7, [rsp + 0x70]\n",
+            "add rsp, 0x88\n",
+            "pop r9\n", "pop r8\n", "pop rcx\n", "pop rdx\n", "pop rsi\n", "pop rdi\n",
+        )
+    };
+}
+
 mod grow;
 
 /// Where a menu's ids come from.
@@ -323,6 +348,7 @@ const LOG_GROUP_CUT: u32 = 1 << 18;
 const LOG_GROUP_FLAT: u32 = 1 << 19;
 const LOG_GROUP_ROW: u32 = 1 << 20;
 const LOG_GROUP_EMPTY: u32 = 1 << 21;
+const LOG_PANE: u32 = 1 << 22;
 
 /// How often the entry list is asked for again (plugins turned on or off, a language change).
 const REFRESH: Duration = Duration::from_secs(3);
@@ -416,23 +442,39 @@ macro_rules! helper_slot {
     };
 }
 
-/// macOS (P.89): the menus' arm64 entries are not written yet. [`prepare`] refuses before any
-/// detour goes in, so these only stand in for the names the shared code uses.
+/// macOS arm64 (AAPCS64, P.89): the helper takes the `Vec` in `x0` (and the record in `x1`);
+/// `x19`/`x20` (callee-saved) keep the `Vec` and the return address (`x30`) across the original,
+/// and [`on_pushed`] gets `(index, vec, ret)` in `x0`, `x1`, `x2`. A frame of its own keeps `sp`
+/// 16-byte aligned; the helpers take no stack arguments.
 #[cfg(target_os = "macos")]
 macro_rules! helper_slot {
     ($entry:ident, $original:ident, $index:literal) => {
         static $original: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn $entry() {}
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn $entry() {
+            std::arch::naked_asm!(
+                "stp x29, x30, [sp, #-32]!",
+                "mov x29, sp",
+                "stp x19, x20, [sp, #16]",
+                "mov x19, x0",
+                "mov x20, x30",
+                "adrp x16, {original}@PAGE",
+                "ldr x16, [x16, {original}@PAGEOFF]",
+                "blr x16",
+                concat!("mov w0, #", $index),
+                "mov x1, x19",
+                "mov x2, x20",
+                "bl {hook}",
+                "ldp x19, x20, [sp, #16]",
+                "ldp x29, x30, [sp], #32",
+                "ret",
+                hook = sym on_pushed,
+                original = sym $original,
+            );
+        }
     };
 }
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn user_entry() {}
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn dispatch_entry() {}
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn submenu_entry() {}
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn build_entry() {}
 
 helper_slot!(push_entry_0, ORIGINAL_0, "0");
 helper_slot!(push_entry_1, ORIGINAL_1, "1");
@@ -467,11 +509,6 @@ pub unsafe fn prepare(
     sink: Arc<dyn MenuSink>,
     log: LogFn,
 ) -> Result<(), HookError> {
-    if cfg!(target_os = "macos") {
-        return Err(HookError::Detour(
-            "context menus have no arm64 entries yet (macOS, P.89)".into(),
-        ));
-    }
     if item_size == 0 || item_size > ITEM_MAX {
         return Err(HookError::Detour(format!(
             "the entry record of {item_size:#x} bytes does not fit the hook's buffers"
@@ -677,6 +714,11 @@ pub unsafe fn prepare(
         let hook = unsafe { set.add(entry as *const (), submenu_entry as *const ()) }?;
         SUBMENU_ORIGINAL.store(hook.original() as usize, Ordering::Release);
     }
+    if cfg!(target_os = "macos") && records.is_some() {
+        return Err(HookError::Detour(
+            "the server menu's record pass has no arm64 entry (macOS)".into(),
+        ));
+    }
     if let Some(r) = records {
         // SAFETY: forwarded from the caller's contract: the entry of the server menu's
         // record-to-item pass, whole relocatable instructions first; the detour passes every
@@ -695,21 +737,51 @@ pub unsafe fn prepare(
         original.store(hook.original() as usize, Ordering::Release);
     }
     if let Some(site) = build_call {
-        // Grow mode: the stub runs the builder itself and then puts PhoeCord's records into the
-        // Vec it returns; otherwise it only reads the ids and jumps to the builder.
+        // Grow mode: the detour runs the builder itself and then puts PhoeCord's records into the
+        // Vec it returns, on the builder's entry, so whichever of its callers builds the menu on a
+        // right click goes through it (on 2.0.101652 the patched call of the build call locator
+        // showed no sign of running); otherwise the stub only reads the ids and jumps to the
+        // builder.
         let message_grows = STATE.get().is_some_and(|s| {
             s.menus
                 .iter()
                 .any(|m| m.kind == MenuKind::Message && m.grow.is_some())
         });
-        let entry = if message_grows {
-            grow::build_entry_after as *const () as usize
+        let builder = if message_grows {
+            // SAFETY: forwarded from the caller's contract for the build call: its target is the
+            // build function, whose opening the detour engine relocates; the detour passes every
+            // argument register and eight stack words on.
+            unsafe { hook_builder(set, site, grow::build_entry_after as *const () as usize) }?
         } else {
-            build_entry as *const () as usize
+            // SAFETY: forwarded from the caller's contract for the build call.
+            unsafe { hook_build(set, site, build_entry as *const () as usize) }?
         };
-        // SAFETY: forwarded from the caller's contract for the build call.
-        let builder = unsafe { redirect_call(site, entry) }?;
         BUILDER.store(builder, Ordering::Release);
+    }
+    // Grow mode, a diagnostic: the functions `RawVec<MenuItem>::grow_one` is called from are the
+    // menu builders that really run (each logged once), so a live check names the right ones even
+    // where a hook above sits on code that never runs. Our own appends call the original.
+    let grow_fn = grow::GROW.load(Ordering::Acquire);
+    if grows && grow_fn != 0 && cfg!(windows) {
+        // SAFETY: forwarded from the caller's contract: `push` of a grow-mode menu is the client's
+        // `RawVec<MenuItem>::grow_one(vec)`, whole relocatable instructions first; the detour
+        // passes `rcx` and the stack on.
+        let traced = unsafe { set.add(grow_fn as *const (), grow::grow_trace_entry as *const ()) };
+        let log = STATE.get().map(|s| &s.log);
+        match traced {
+            Ok(hook) => {
+                grow::GROW_TRACE_ORIGINAL.store(hook.original() as usize, Ordering::Release);
+                grow::GROW.store(hook.original() as usize, Ordering::Release);
+            }
+            // Only a diagnostic: the menus stay hooked without it.
+            Err(e) => {
+                if let Some(log) = log {
+                    log(&format!(
+                        "context menu: the grow trace is off ({e}); the menus stay hooked"
+                    ));
+                }
+            }
+        }
     }
     let started = std::thread::Builder::new()
         .name("phoecord-menu".into())
@@ -926,31 +998,6 @@ unsafe extern "C" fn dispatch_entry() {
     );
 }
 
-/// Saves the System V argument registers (`rdi`..`r9`, `xmm0`..`xmm7`) around a call of `$hook`
-/// with `$setup` moving its arguments in, then leaves the registers as they came. Six pushes and
-/// `0x88` keep the stack aligned.
-#[cfg(target_os = "linux")]
-macro_rules! sysv_saved {
-    ($($setup:literal),*; $hook:literal) => {
-        concat!(
-            "push rdi\n", "push rsi\n", "push rdx\n", "push rcx\n", "push r8\n", "push r9\n",
-            "sub rsp, 0x88\n",
-            "movdqu [rsp], xmm0\n", "movdqu [rsp + 0x10], xmm1\n",
-            "movdqu [rsp + 0x20], xmm2\n", "movdqu [rsp + 0x30], xmm3\n",
-            "movdqu [rsp + 0x40], xmm4\n", "movdqu [rsp + 0x50], xmm5\n",
-            "movdqu [rsp + 0x60], xmm6\n", "movdqu [rsp + 0x70], xmm7\n",
-            $($setup, "\n",)*
-            "call ", $hook, "\n",
-            "movdqu xmm0, [rsp]\n", "movdqu xmm1, [rsp + 0x10]\n",
-            "movdqu xmm2, [rsp + 0x20]\n", "movdqu xmm3, [rsp + 0x30]\n",
-            "movdqu xmm4, [rsp + 0x40]\n", "movdqu xmm5, [rsp + 0x50]\n",
-            "movdqu xmm6, [rsp + 0x60]\n", "movdqu xmm7, [rsp + 0x70]\n",
-            "add rsp, 0x88\n",
-            "pop r9\n", "pop r8\n", "pop rcx\n", "pop rdx\n", "pop rsi\n", "pop rdi\n",
-        )
-    };
-}
-
 /// Linux: the build call's context is its second argument (`rsi`) and the weak pair its third
 /// (`rdx`; Linux 2.0.101321 also passes a float in `xmm0` and one argument on the stack, kept as
 /// they came).
@@ -993,6 +1040,110 @@ unsafe extern "C" fn dispatch_entry() {
         "ret",
         hook = sym on_dispatch,
         original = sym DISPATCH_ORIGINAL,
+    );
+}
+
+/// Saves the AAPCS64 argument registers (`x0`..`x8`, `q0`..`q7`) and the frame around a call of
+/// `$hook` with `$setup` moving its arguments in, then leaves them as they came, the hook's `x0`
+/// kept in `x9` (a scratch register no argument uses). `0xe0` bytes keep `sp` 16-byte aligned;
+/// the caller's stack arguments stay where they were.
+#[cfg(target_os = "macos")]
+macro_rules! aapcs_saved {
+    ($($setup:literal),*; $hook:literal) => {
+        concat!(
+            "stp x29, x30, [sp, #-0xe0]!\n", "mov x29, sp\n",
+            "stp x0, x1, [sp, #0x10]\n", "stp x2, x3, [sp, #0x20]\n",
+            "stp x4, x5, [sp, #0x30]\n", "stp x6, x7, [sp, #0x40]\n",
+            "str x8, [sp, #0x50]\n",
+            "stp q0, q1, [sp, #0x60]\n", "stp q2, q3, [sp, #0x80]\n",
+            "stp q4, q5, [sp, #0xa0]\n", "stp q6, q7, [sp, #0xc0]\n",
+            $($setup, "\n",)*
+            "bl ", $hook, "\n",
+            "mov x9, x0\n",
+            "ldp q0, q1, [sp, #0x60]\n", "ldp q2, q3, [sp, #0x80]\n",
+            "ldp q4, q5, [sp, #0xa0]\n", "ldp q6, q7, [sp, #0xc0]\n",
+            "ldr x8, [sp, #0x50]\n",
+            "ldp x0, x1, [sp, #0x10]\n", "ldp x2, x3, [sp, #0x20]\n",
+            "ldp x4, x5, [sp, #0x30]\n", "ldp x6, x7, [sp, #0x40]\n",
+            "ldp x29, x30, [sp], #0xe0\n",
+        )
+    };
+}
+
+/// Jumps to the function whose address `$slot` (a `sym`) holds, through `x16`.
+#[cfg(target_os = "macos")]
+macro_rules! aapcs_jump {
+    ($slot:literal) => {
+        concat!(
+            "adrp x16, ",
+            $slot,
+            "@PAGE\n",
+            "ldr x16, [x16, ",
+            $slot,
+            "@PAGEOFF]\n",
+            "br x16\n",
+        )
+    };
+}
+
+/// macOS arm64: the message menu's build function itself is detoured (a `bl` reaches only
+/// ±128 MiB, so the call is not redirected as on Windows and Linux). It returns its `Vec` through
+/// `x8`; the context comes in `x0` and the weak pair in `x1` (2.0.101321).
+#[cfg(target_os = "macos")]
+#[unsafe(naked)]
+unsafe extern "C" fn build_entry() {
+    std::arch::naked_asm!(
+        aapcs_saved!(; "{hook}"),
+        aapcs_jump!("{builder}"),
+        hook = sym on_build,
+        builder = sym BUILDER,
+    );
+}
+
+/// macOS arm64: the user menu's builder takes the user's id in `x0` and the server's in `x2`
+/// (its return slot in `x8`).
+#[cfg(target_os = "macos")]
+#[unsafe(naked)]
+unsafe extern "C" fn user_entry() {
+    std::arch::naked_asm!(
+        aapcs_saved!("mov x1, x2"; "{hook}"),
+        aapcs_jump!("{original}"),
+        hook = sym on_user,
+        original = sym USER_ORIGINAL,
+    );
+}
+
+/// macOS arm64: the server menu's id dispatcher takes the server's id in `x3` and the element id
+/// in `x4` (pointer) and `x5` (length); `w0 = 0xff` answers "nothing to do".
+#[cfg(target_os = "macos")]
+#[unsafe(naked)]
+unsafe extern "C" fn dispatch_entry() {
+    std::arch::naked_asm!(
+        aapcs_saved!("mov x0, x4", "mov x1, x5", "mov x2, x3"; "{hook}"),
+        "cbnz w9, 2f",
+        aapcs_jump!("{original}"),
+        "2:",
+        "mov w0, #0xff",
+        "ret",
+        hook = sym on_dispatch,
+        original = sym DISPATCH_ORIGINAL,
+    );
+}
+
+/// macOS arm64: the submenu builder returns its `Vec` through `x8` and takes the opening record's
+/// element id in `x2` (pointer) and `x3` (length).
+#[cfg(target_os = "macos")]
+#[unsafe(naked)]
+unsafe extern "C" fn submenu_entry() {
+    std::arch::naked_asm!(
+        aapcs_saved!("mov x0, x8", "mov x1, x2", "mov x2, x3"; "{hook}"),
+        "cbnz w9, 2f",
+        aapcs_jump!("{original}"),
+        "2:",
+        "mov x0, x8",
+        "ret",
+        hook = sym on_submenu,
+        original = sym SUBMENU_ORIGINAL,
     );
 }
 
@@ -1224,6 +1375,7 @@ fn client_vec(state: &State, vec: usize, size: usize, records: &[Vec<u8>]) -> bo
 /// The detour on the 2.0.x server menu's record-to-item pass (2.0.101441, [`Records`]): hands
 /// the records' `Vec` (`rdx`) to [`on_records`], then jumps to the pass with every register and
 /// the stack as they came. Alignment: four pushes and `0x28`.
+#[cfg(not(target_os = "macos"))]
 #[unsafe(naked)]
 unsafe extern "C" fn records_entry() {
     std::arch::naked_asm!(
@@ -1244,6 +1396,11 @@ unsafe extern "C" fn records_entry() {
         original = sym RECORDS_ORIGINAL,
     );
 }
+
+/// macOS: the record pass is not located on arm64 (2.0.101321 has a push helper); [`prepare`]
+/// refuses a server menu that needs it before any detour goes in.
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn records_entry() {}
 
 extern "C" fn on_records(vec: usize) {
     let Some(state) = STATE.get() else { return };
@@ -1436,12 +1593,90 @@ extern "C" fn on_build(ctx: usize, pair: usize) {
             MESSAGE.store(m, Ordering::Relaxed);
             // The build call's third argument holds the chat pane's weak handle, which the
             // reply and edit commands of MessageClickActions need (2.4.18).
-            crate::hooks::message_command::shared().offer_pair(&ProcessMemory, pair);
+            if crate::hooks::message_command::shared().offer_pair(&ProcessMemory, pair) {
+                once(state, LOG_PANE, || {
+                    "message row clicks: chat pane found from a message menu's build".into()
+                });
+            }
         },
     );
 }
 
+/// Sends the message menu's build call at `site` through [`build_entry`]; returns where
+/// [`build_entry`] goes on to (the build function, or its relocated opening).
+///
+/// # Safety
+/// `site` must be the call of the message menu's build function in the client's code.
+#[cfg(not(target_os = "macos"))]
+unsafe fn hook_build(_set: &mut HookSet, site: usize, entry: usize) -> Result<usize, HookError> {
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { redirect_call(site, entry) }
+}
+
+/// macOS arm64: a `bl` reaches ±128 MiB, so the build function the call at `site` enters is
+/// detoured instead; its other caller (which converts the menu at once) passes through
+/// [`on_build`] too, with the same message's context.
+///
+/// # Safety
+/// `site` must be the `bl` of the message menu's build function in the client's code, whose
+/// opening the detour engine can relocate.
+#[cfg(target_os = "macos")]
+unsafe fn hook_build(set: &mut HookSet, site: usize, entry: usize) -> Result<usize, HookError> {
+    let builder = called_before(&ProcessMemory, site + 4)
+        .ok_or_else(|| HookError::Detour(format!("the build call at {site:#x} is not a bl")))?;
+    // SAFETY: forwarded from the caller's contract; `entry` ([`build_entry`] on macOS, where grow
+    // mode is off) passes every argument register, `x8` and the stack on.
+    let hook = unsafe { set.add(builder as *const (), entry as *const ()) }?;
+    Ok(hook.original() as usize)
+}
+
+/// Detours the build function the call at `site` enters (every caller of it then goes through
+/// `entry`, not only this call); returns its original, which `entry` calls. A grow-mode build's
+/// message menu (2.0.101652): its builder has two callers, and the one `site` is in showed no sign
+/// of running on a right click in the first live check.
+///
+/// # Safety
+/// `site` must be the call (`call rel32`, or `call [rip + slot]` on Linux) of the message menu's
+/// build function in the client's code, whose opening the detour engine can relocate.
+#[cfg(not(target_os = "macos"))]
+unsafe fn hook_builder(set: &mut HookSet, site: usize, entry: usize) -> Result<usize, HookError> {
+    let builder = [5, 6]
+        .into_iter()
+        .find_map(|len| called_before(&ProcessMemory, site + len))
+        .ok_or_else(|| {
+            HookError::Detour(format!("the build call at {site:#x} is not a call to read"))
+        })?;
+    // SAFETY: forwarded from the caller's contract; `entry` ([`grow::build_entry_after`]) passes
+    // every argument register and eight stack words on to the original.
+    let hook = unsafe { set.add(builder as *const (), entry as *const ()) }?;
+    Ok(hook.original() as usize)
+}
+
+/// macOS arm64: [`hook_build`] already detours the build function.
+#[cfg(target_os = "macos")]
+unsafe fn hook_builder(set: &mut HookSet, site: usize, entry: usize) -> Result<usize, HookError> {
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { hook_build(set, site, entry) }
+}
+
+/// macOS arm64: the target of the `bl` that returns to `ret`, if that is what precedes it.
+#[cfg(target_os = "macos")]
+fn called_before(mem: &dyn Memory, ret: usize) -> Option<usize> {
+    let mut b = [0u8; 4];
+    if !mem.read(ret.checked_sub(4)?, &mut b) {
+        return None;
+    }
+    let word = u32::from_le_bytes(b);
+    if word & 0xFC00_0000 != 0x9400_0000 {
+        return None;
+    }
+    // imm26, sign-extended, in words.
+    let off = (((word & 0x03FF_FFFF) << 6) as i32 >> 4) as isize;
+    (ret - 4).checked_add_signed(off)
+}
+
 /// The target of the `call rel32` that returns to `ret`, if that is what precedes it.
+#[cfg(not(target_os = "macos"))]
 fn called_before(mem: &dyn Memory, ret: usize) -> Option<usize> {
     let mut b = [0u8; 6];
     if !mem.read(ret.checked_sub(6)?, &mut b) {
@@ -2537,7 +2772,79 @@ mod tests {
         assert!(offered(&other, &click(None), false));
     }
 
+    /// What the stand-in originals below were called with.
+    #[cfg(target_os = "macos")]
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    struct Big([u64; 4]);
+
+    #[cfg(target_os = "macos")]
+    extern "C" fn fake_push(vec: u64, item: u64) {
+        SEEN.lock().unwrap().extend([vec, item]);
+    }
+
+    /// Eight register arguments, a float and a return through `x8`: everything an arm64 entry
+    /// must hand on untouched.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    extern "C" fn fake_builder(
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+        f: u64,
+        g: u64,
+        h: u64,
+        x: f64,
+    ) -> Big {
+        Big([a + b + c + d, e + f + g + h, x.to_bits(), a * 10 + h])
+    }
+
+    #[cfg(target_os = "macos")]
+    type Builder = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, f64) -> Big;
+
+    /// The naked arm64 entries call their original with every argument as it came (no state is
+    /// prepared here, so the hooks they call do nothing).
     #[test]
+    #[cfg(target_os = "macos")]
+    fn the_arm64_entries_hand_every_argument_on() {
+        ORIGINAL_3.store(fake_push as *const () as usize, Ordering::Release);
+        // SAFETY: `push_entry_3` takes the helper's `(vec, item)` and calls `ORIGINAL_3`.
+        let push: extern "C" fn(u64, u64) = unsafe { std::mem::transmute(push_entry_3 as Entry) };
+        push(0x1111, 0x2222);
+        assert_eq!(*SEEN.lock().unwrap(), [0x1111, 0x2222]);
+
+        let want = fake_builder(1, 2, 3, 4, 5, 6, 7, 8, 1.5);
+        for (entry, original) in [
+            (user_entry as Entry, &USER_ORIGINAL),
+            (dispatch_entry as Entry, &DISPATCH_ORIGINAL),
+            (submenu_entry as Entry, &SUBMENU_ORIGINAL),
+            (build_entry as Entry, &BUILDER),
+        ] {
+            original.store(fake_builder as *const () as usize, Ordering::Release);
+            // SAFETY: each entry ends in a jump to its original with the registers as they came.
+            let call: Builder = unsafe { std::mem::transmute(entry) };
+            assert_eq!(call(1, 2, 3, 4, 5, 6, 7, 8, 1.5), want);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_arm64_anchor_bl_gives_the_function_to_watch() {
+        // `bl +0x10` (0x94000004), then `bl -0x8` (0x97fffffe), then a `nop`.
+        let code: [u32; 3] = [0x9400_0004, 0x97FF_FFFE, 0xD503_201F];
+        let at = code.as_ptr() as usize;
+        assert_eq!(called_before(&ProcessMemory, at + 4), Some(at + 0x10));
+        assert_eq!(called_before(&ProcessMemory, at + 8), Some(at + 4 - 8));
+        assert_eq!(called_before(&ProcessMemory, at + 12), None);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
     fn the_anchor_call_gives_the_function_to_watch() {
         // `call +0x10` then the anchor.
         let code = [0xE8u8, 0x10, 0, 0, 0, 0x90];
@@ -2551,6 +2858,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn an_anchor_call_through_a_slot_gives_the_function_in_the_slot() {
         // `call [rip + 2]; nop; nop; <function>`, as Linux calls (3.4.4).
         #[repr(C, align(8))]

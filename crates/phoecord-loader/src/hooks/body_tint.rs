@@ -28,6 +28,12 @@
 //!
 //! Nothing but the config the builder is handed is written, at offsets decoded from this image,
 //! and only when the default colour read there is not a transparent one.
+//!
+//! The same builder builds the message's header (its name producer and name calls are called
+//! from it), so the hook also tells [`super::header_nodes`] which message is being built, its
+//! author read off the message ([`super::header_nodes::message_at`]): IrcColors, the pronouns
+//! and the header marks on 2.0.x. The hook is then in without MessageLogger's red text, which is
+//! [`prepare`]'s `red` (`None`: nothing is written).
 
 /// The body text's colour in `row_colors`.
 pub const TEXT: usize = 0;
@@ -142,10 +148,11 @@ mod install {
     type Red = Box<dyn Fn(u64) -> bool + Send + Sync>;
 
     static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-    static STATE: OnceLock<(Layout, Red)> = OnceLock::new();
+    static STATE: OnceLock<(Layout, Option<Red>)> = OnceLock::new();
 
     /// Prepares the hook over the body builder at `target`; the caller installs the set. `red`
-    /// says whether a message's body is drawn in red.
+    /// says whether a message's body is drawn in red (`None`: the hook only names the message
+    /// to the header hooks).
     ///
     /// # Safety
     /// `target` must be the entry of the message body builder located in this image, `layout`
@@ -154,7 +161,7 @@ mod install {
         set: &mut HookSet,
         target: usize,
         layout: Layout,
-        red: Red,
+        red: Option<Red>,
     ) -> Result<(), HookError> {
         if STATE.set((layout, red)).is_err() {
             return Ok(());
@@ -186,21 +193,37 @@ mod install {
         let Some((layout, red)) = STATE.get() else {
             return build();
         };
-        // A panic must not reach the client: asking is done before the build, outside of it.
-        let red = |id| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| red(id))).unwrap_or(false)
+        let tinted = || {
+            let Some(red) = red else {
+                return build();
+            };
+            // A panic must not reach the client: asking is done before the build, outside of it.
+            let red = |id| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| red(id))).unwrap_or(false)
+            };
+            // SAFETY: the builder's own first two arguments, at offsets decoded from this
+            // image's builder.
+            unsafe {
+                tinting(
+                    message as *const u8,
+                    config as *mut u8,
+                    *layout,
+                    RED_RGBA,
+                    red,
+                    build,
+                )
+            }
         };
-        // SAFETY: the builder's own first two arguments, at offsets decoded from this image's
-        // builder.
-        unsafe {
-            tinting(
-                message as *const u8,
-                config as *mut u8,
-                *layout,
-                RED_RGBA,
-                red,
-                build,
-            )
+        // The header is built inside: its hooks learn which message (read failures leave it
+        // out; nothing is written). A panic here must not reach the client either.
+        let memory = crate::hooks::ProcessMemory;
+        let message =
+            std::panic::catch_unwind(|| crate::hooks::header_nodes::message_at(&memory, message))
+                .ok()
+                .flatten();
+        match message {
+            Some(message) => crate::hooks::header_nodes::building(message, tinted),
+            None => tinted(),
         }
     }
 }

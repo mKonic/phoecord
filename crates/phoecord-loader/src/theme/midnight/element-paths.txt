@@ -48,3 +48,14 @@ page-language > root > workspace > layer > layer-trap-user-settings > {}-scrim >
 # PhoeCord's own overlay rows (named in #920), pinned in the chrome view; written here by hand.
 page-language > root > phoecord-title-buttons
 page-language > root > phoecord-toolbox
+# Added by hand for the layout fix (2026-12-16), from the same recording (element-ids.json,
+# serial 14), with their `div:nth-child(n)` levels as recorded.
+page-language > root > workspace > app-body > div > rail-nav > div
+page-language > root > workspace > app-title > div > title-bar > div:nth-child(5)
+page-language > root > workspace > app-body > div > chat-pane > div:nth-child(3) > composer-area > div
+page-language > root > mana_foundation::leaf::Leaf > layers-tips > div > div:nth-child(2) > mana_gpui::components::motion::effects::ScaleFade > div > mana-tooltip-of:{} > div > div:nth-child(1)
+page-language > root > div > window-controls > div:nth-child(1) > div:nth-child(1)
+page-language > root > mana_foundation::leaf::Leaf > layers-tips > div > div:nth-child(2) > mana_gpui::components::motion::effects::ScaleFade > div > mana-tooltip-of:{} > div > div:nth-child(2)
+page-language > root > workspace > app-body > rail-nav > rail > rail-list > div > div:nth-child(1) > div:nth-child(1) > home > leyline::half_pill::NativeHalfPill > div
+page-language > root > workspace > app-body > rail-nav > rail > rail-list > div > div:nth-child(1) > div:nth-child(1) > home > mana-tooltip-hover
+page-language > root > workspace > app-body > rail-nav > rail > rail-list > div > div:nth-child(1) > div:nth-child(1) > home > mana_gpui::components::blob_mask::rail::HoverRegion > hover

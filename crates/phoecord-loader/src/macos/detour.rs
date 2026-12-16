@@ -222,9 +222,25 @@ pub unsafe fn write_data(at: usize, bytes: &[u8]) -> Result<(), DetourError> {
     if kr != mach::KERN_SUCCESS {
         return Err(DetourError::Patch("cannot make the data writable"));
     }
-    // SAFETY: the range is writable now and lies inside the pages made so.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+    // SAFETY: the range is writable now and lies inside the pages made so. The copy is one asm
+    // loop with no call in it: until the pages are executable again, any code on them cannot run,
+    // and a debug build's `copy_nonoverlapping` calls its precondition check, which may lie on
+    // them (it did in the loader's own tests, next to a detoured stand-in).
+    if !bytes.is_empty() {
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                "ldrb {t:w}, [{src}], #1",
+                "strb {t:w}, [{dst}], #1",
+                "subs {n}, {n}, #1",
+                "b.ne 2b",
+                src = inout(reg) bytes.as_ptr() => _,
+                dst = inout(reg) at => _,
+                n = inout(reg) bytes.len() => _,
+                t = out(reg) _,
+                options(nostack),
+            );
+        }
     }
     // SAFETY: the same pages, back to read-only.
     let kr =
@@ -259,9 +275,25 @@ pub unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), DetourError> {
     if kr != mach::KERN_SUCCESS {
         return Err(DetourError::Patch("cannot make the target writable"));
     }
-    // SAFETY: the range is writable now and lies inside the pages made so.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+    // SAFETY: the range is writable now and lies inside the pages made so. The copy is one asm
+    // loop with no call in it: until the pages are executable again, any code on them cannot run,
+    // and a debug build's `copy_nonoverlapping` calls its precondition check, which may lie on
+    // them (it did in the loader's own tests, next to a detoured stand-in).
+    if !bytes.is_empty() {
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                "ldrb {t:w}, [{src}], #1",
+                "strb {t:w}, [{dst}], #1",
+                "subs {n}, {n}, #1",
+                "b.ne 2b",
+                src = inout(reg) bytes.as_ptr() => _,
+                dst = inout(reg) at => _,
+                n = inout(reg) bytes.len() => _,
+                t = out(reg) _,
+                options(nostack),
+            );
+        }
     }
     // SAFETY: the same pages, back to read-execute.
     let kr = unsafe {

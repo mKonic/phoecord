@@ -390,6 +390,14 @@ fn analyze(log: &Logger) -> Option<Report> {
         }
     });
     locate_structural(log, &v, pristine.as_deref());
+    // NoSystemBadge goes in first, before the signatures and the UI hooks (over a second on
+    // 2.0.x, longer when the locators run): the client draws its unread badge as soon as it knows
+    // the count and draws it again only when the count changes, so a later detour left the badge
+    // of the start on (7medic, 2026-12-16).
+    let no_badge = version::ClientKind::of(&exe.to_string_lossy(), v.file_version.as_deref())
+        == version::ClientKind::Phoenix
+        && !crate::hooks::skip::skipped("patches")
+        && install_no_system_badge(log);
     let text = pristine.as_deref().unwrap_or(text);
     log.log(&format!("using signature table {key}"));
     let mut missed = 0;
@@ -416,7 +424,7 @@ fn analyze(log: &Logger) -> Option<Report> {
     }
     let kind = version::ClientKind::of(&exe.to_string_lossy(), v.file_version.as_deref());
     let mut menu = false;
-    let mut patched = false;
+    let mut patched = no_badge;
     #[cfg(target_arch = "x86_64")]
     report_full_ready(log, sigs);
     #[cfg(target_arch = "x86_64")]
@@ -462,7 +470,6 @@ fn analyze(log: &Logger) -> Option<Report> {
             patched |= install_frame_scripts(log);
             patched |= install_no_mosaic(log);
             patched |= install_plain_folder_icon(log, v.file_version.as_deref());
-            patched |= install_no_system_badge(log);
             patched |= install_mention_avatars(log, sigs, text, &v);
             patched |= install_avatar_viewer(log);
         }
@@ -2227,6 +2234,42 @@ fn install_plain_folder_icon(log: &Logger, file_version: Option<&str>) -> bool {
     }
 }
 
+/// NoSystemBadge: takes off a taskbar badge the client drew before the detour was in, on a
+/// thread of our own (COM is initialised there). Waits `BADGE_CLEAR_DELAY` first, so a call
+/// of the client's that was already past the detour's site when it went in has returned. Logs
+/// one line.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn clear_shown_badge(log: &Logger) {
+    const BADGE_CLEAR_DELAY: Duration = Duration::from_secs(1);
+    let spawned = std::thread::Builder::new()
+        .name("phoecord-no-badge".into())
+        .spawn(|| {
+            // A panic must never unwind into the client's process.
+            let _ = panic::catch_unwind(|| {
+                std::thread::sleep(BADGE_CLEAR_DELAY);
+                let log = Logger::from_env();
+                let id = crate::hooks::no_system_badge::ID;
+                match crate::hooks::no_system_badge::clear_shown() {
+                    Ok(0) => log.log(&format!(
+                        "{id}: no window cleared (none shown yet, or the shell refused)"
+                    )),
+                    Ok(n) => log.log(&format!(
+                        "{id}: taskbar badge drawn before the detour cleared on {n} window(s)"
+                    )),
+                    Err(e) => log.log(&format!(
+                        "{id}: taskbar badge drawn before the detour not cleared ({e}); it goes at the next unread change"
+                    )),
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        log.log(&format!(
+            "{}: taskbar badge not cleared (thread not started: {e})",
+            crate::hooks::no_system_badge::ID
+        ));
+    }
+}
+
 /// NoSystemBadge (P.64), if the user switched it on, from the structural `taskbar_overlay` and
 /// `tray_icon` targets: each part goes on where its target is found. Returns whether any is in
 /// place.
@@ -2291,6 +2334,9 @@ fn install_no_system_badge(log: &Logger) -> bool {
                         |t| format!("state {} drawn as {}", t.unread, t.plain)
                     )
                 ));
+                if overlay.is_some() {
+                    clear_shown_badge(log);
+                }
                 true
             }
             Err(e) => {
@@ -3214,45 +3260,6 @@ fn view_surfaces() -> crate::hooks::view_wrap::ViewHooks {
     crate::hooks::view_wrap::ViewHooks::new()
 }
 
-/// Serves and draws `theme`'s `[background]` picture, or stops drawing one (3.1.4). Does nothing
-/// while the background surface is not registered. The loopback server starts on the first
-/// picture.
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn apply_background(theme: &crate::theme::Theme, log: &Logger) {
-    use crate::theme::serve::PictureServer;
-    static SERVER: std::sync::OnceLock<Option<PictureServer>> = std::sync::OnceLock::new();
-    if !crate::worker::BACKGROUND_ON.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let Some(background) = &theme.background else {
-        if let Some(Some(server)) = SERVER.get() {
-            let _ = server.set(None);
-        }
-        crate::hooks::background::set_url(None);
-        return;
-    };
-    let server = SERVER.get_or_init(|| match PictureServer::start() {
-        Ok(server) => Some(server),
-        Err(e) => {
-            log.log(&format!("background: off (no loopback server: {e})"));
-            None
-        }
-    });
-    let Some(server) = server else {
-        return;
-    };
-    match server.set(Some(&background.image)) {
-        Ok(url) => {
-            crate::hooks::background::set_url(url.as_deref());
-            log.log(&format!("background: {}", background.image.display()));
-        }
-        Err(e) => {
-            crate::hooks::background::set_url(None);
-            log.log(&format!("background: not drawn ({e})"));
-        }
-    }
-}
-
 /// CallTimer's hover card on a voice user's row (P.25): placed only when `[plugins.call_timer]`
 /// is enabled at start and the row builder and the functions the card is drawn with are found.
 #[cfg(target_arch = "x86_64")]
@@ -3859,7 +3866,7 @@ fn install_theme(log: &Logger) -> bool {
         };
         let palette = install_palette(log, &image, base, &theme);
         let remap = install_colour_remap(log, &image, base, &theme);
-        apply_background(&theme, log);
+        crate::worker::apply_background(&theme, log);
         let background = crate::worker::BACKGROUND_ON.load(std::sync::atomic::Ordering::Relaxed);
         if palette || remap || background {
             crate::worker::watch_theme(path, paths.config.clone(), theme);

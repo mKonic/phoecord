@@ -4,6 +4,8 @@
 #[cfg(desktop_locators)]
 pub mod animate;
 #[cfg(desktop_locators)]
+pub mod app;
+#[cfg(desktop_locators)]
 pub mod autocomplete;
 #[cfg(desktop_locators)]
 pub mod build_expiry;
@@ -68,6 +70,8 @@ pub mod mention_avatars;
 pub mod menu;
 #[cfg(desktop_locators)]
 pub mod message;
+#[cfg(desktop_locators)]
+pub mod message_author;
 pub mod message_fade;
 #[cfg(desktop_locators)]
 pub mod modal;

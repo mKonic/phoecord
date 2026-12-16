@@ -327,6 +327,28 @@ fn the_header_nodes_are_found_on_the_given_builds() {
     }
 }
 
+/// IrcColors on Discord 2.0.x: the message serializer names where a message keeps its id and its
+/// author, and the author's `User` its id (Stable 2.0.101321 and 2.0.101652: `id` +0x1e8,
+/// `guild_id` +0, `author` +0x1d0, the user +0x10 into it, its id +0x28).
+#[test]
+fn the_message_author_is_found_on_the_given_builds() {
+    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_EXE") else {
+        eprintln!("PHOECORD_PHOENIX_EXE is not set: nothing to check");
+        return;
+    };
+    for path in std::env::split_paths(&paths) {
+        let name = path.display().to_string();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
+        let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+        let found = phoecord_sigs::locate::message_author::message_author(&ix)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        eprintln!("{name}: {found:x?}");
+        assert!(found.user <= 0x40, "{name}");
+        assert_ne!(found.author, found.message_id, "{name}");
+    }
+}
+
 /// HideNitroClutter: each row above the DM list has one slot, and both quest card views one
 /// render, on each given Linux build.
 #[test]

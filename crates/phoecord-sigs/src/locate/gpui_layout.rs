@@ -333,29 +333,40 @@ fn field_dropped(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
             })
         })
     };
+    // The address passed as the argument may be computed into a scratch register first and only
+    // moved into place right before the call (Linux x64, Discord 2.0.101652+: `lea r12, [self +
+    // off]; mov rdi, r12; call drop_in_place`), instead of the `lea` writing `arg0` directly.
+    // Follow at most a few such moves back from the call to the `Offset` that actually computed
+    // the address.
+    const HOPS: usize = 4;
+    let offset_into = |at: usize| {
+        let mut want = arg0;
+        let mut cursor = at;
+        for _ in 0..HOPS {
+            let (idx, before) = steps[..cursor]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, before)| before.writes & (1 << want) != 0)?;
+            match before.op {
+                Op::Offset { reg, base, offset } if reg == want => {
+                    return Some((idx, base, offset));
+                }
+                Op::Move { dst, src } if dst == want => {
+                    want = src;
+                    cursor = idx;
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
     steps.iter().enumerate().find_map(|(at, step)| {
         let Op::Call(callee) = step.op else {
             return None;
         };
-        let last_write = |reg: Reg, before: usize| {
-            steps[..before]
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, step)| step.writes & (1 << reg) != 0)
-        };
-        let mut set = last_write(arg0, at)?;
-        // Linux 2.0.101652 keeps the field's address in another register first
-        // (`lea r12, [rsi + off]; mov rdi, r12`).
-        if let Op::Move { dst, src } = set.1.op
-            && dst == arg0
-        {
-            set = last_write(src, set.0)?;
-        }
-        let Op::Offset { base, offset, .. } = set.1.op else {
-            return None;
-        };
-        (offset > 0 && off_stack(ix, &regs[set.0], base) && tests_tag(callee))
+        let (set_at, base, offset) = offset_into(at)?;
+        (offset > 0 && off_stack(ix, &regs[set_at], base) && tests_tag(callee))
             .then(|| usize::try_from(offset).ok())?
     })
 }

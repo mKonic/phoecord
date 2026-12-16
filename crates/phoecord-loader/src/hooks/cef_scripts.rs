@@ -42,6 +42,8 @@
 //! CEF's versioned API. Each struct starts with its own size, so a slot past the end is refused
 //! instead of read.
 
+// Only the Linux x86-64 hooks take the scripts; elsewhere the helpers above `imp` stand alone.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use super::frame_scripts::Ready;
 
 /// The library that exports [`CREATE`], by file name.

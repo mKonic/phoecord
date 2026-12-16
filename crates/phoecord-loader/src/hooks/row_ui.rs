@@ -92,6 +92,15 @@ pub trait RowSource: Send + Sync + 'static {
     fn name_color(&self, _id: u64) -> Option<(u32, Vec<String>)> {
         None
     }
+    /// IrcColors' colour for the author's name in a header built of nodes (2.0.x,
+    /// [`header_nodes`]), for the message as the header's builder knows it: its author read off
+    /// the message where that worked.
+    fn header_color(&self, message: &header_nodes::Message) -> HeaderColor {
+        HeaderColor {
+            tint: self.name_color(message.id).map(|(rgb, _)| rgb),
+            ..HeaderColor::default()
+        }
+    }
     /// What the message-row plugins of task 2.4.13 keep about it, `now_ms` being now in
     /// milliseconds since the Unix epoch.
     fn extras(&self, _id: u64, _now_ms: i64) -> Extras {
@@ -194,6 +203,38 @@ impl RowSource for Plugins {
         Some((color, shown))
     }
 
+    /// The author read off the message wins; the names model (gateway messages only on 2.0.x,
+    /// where the REST histories pass the loader by) is the fallback. A server not known is a DM
+    /// unless IrcColors colours DMs only. Whether a role colour is kept is the client's colour's
+    /// own say ([`HeaderColor::keep_client_color`]), not the model's.
+    fn header_color(&self, message: &header_nodes::Message) -> HeaderColor {
+        use phoecord_plugins::irc_colors;
+        if !self.irc_colors {
+            return HeaderColor::default();
+        }
+        let names = phoecord_plugins::names::shared_names();
+        let options = irc_colors::shared_options().options();
+        let known = names.author_of(message.id);
+        let Some(author) = message.author.or(known.map(|(_, author)| author)) else {
+            return HeaderColor::default();
+        };
+        let guild = message.guild.or(known.map(|(guild, _)| guild));
+        let asked = irc_colors::Options {
+            only_without_color: false,
+            ..options
+        };
+        let tint = match guild {
+            Some(guild) => irc_colors::user_color(&names, asked, guild, author),
+            None if options.only_in_dms => None,
+            None => irc_colors::user_color(&names, asked, None, author),
+        };
+        HeaderColor {
+            tint,
+            keep_client_color: options.only_without_color,
+            author: Some(author),
+        }
+    }
+
     fn extras(&self, id: u64, now_ms: i64) -> Extras {
         Extras {
             reply: phoecord_plugins::reply_timestamp::shared_replies().get(id),
@@ -235,17 +276,35 @@ impl RowSource for Plugins {
     }
 }
 
-/// What `id`'s header gets on a build whose headers are UI nodes ([`header_nodes`]): IrcColors'
-/// colour for the name, then the header marks and the pronouns after it.
-pub fn header_decor<S: RowSource>(source: &S, id: u64) -> header_nodes::Decor {
+/// IrcColors' colour for a header's name ([`RowSource::header_color`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeaderColor {
+    /// `0xRRGGBB`.
+    pub tint: Option<u32>,
+    /// The client's own colour for the name (a role colour) wins where it has one.
+    pub keep_client_color: bool,
+    /// The author it is for.
+    pub author: Option<u64>,
+}
+
+/// What `message`'s header gets on a build whose headers are UI nodes ([`header_nodes`]):
+/// IrcColors' colour for the name, then the header marks and the pronouns after it.
+pub fn header_decor<S: RowSource>(
+    source: &S,
+    message: &header_nodes::Message,
+) -> header_nodes::Decor {
+    let id = message.id;
     let header = source.header(id);
     let marks = source.marks(id);
+    let color = source.header_color(message);
     header_nodes::Decor {
-        tint: source.name_color(id).map(|(rgb, _)| rgb),
+        tint: color.tint,
+        keep_client_color: color.keep_client_color,
         pieces: header_nodes::pieces(
             marks.iter().map(|m| (m.mark.text.as_str(), m.mark.color)),
             header.as_ref().map(|h| h.pronouns.as_str()),
         ),
+        author: color.author,
     }
 }
 
@@ -758,8 +817,11 @@ impl<M: Memory + Send + Sync + 'static, S: RowSource> ViewHook for RowUiHook<M, 
         // Vencord.
         let placed = if header_nodes::on() {
             // The header's nodes got the pronouns during the render, if anything did: its
-            // elements are not made yet, so they are not walked.
+            // elements are not made yet, so they are not walked. Where the header is built
+            // outside the render (its own frame, [`header_nodes::building`]), that it worked once
+            // is all the row can know.
             header.is_some_and(|done| done.id == id && done.pronouns)
+                || header_nodes::pronouns_placed()
         } else {
             self.place_header(id, call.out)
         };
@@ -1535,17 +1597,21 @@ mod tests {
         };
         hook.before(&call);
         assert_eq!(header_nodes::rendering(), Some(ID));
-        let pieces = header_nodes::take_pieces(&|id| header_decor(&Pronounced, id));
+        let pieces = header_nodes::take_pieces(&|m| header_decor(&Pronounced, m));
         assert_eq!(pieces.len(), 1);
         assert_eq!(pieces[0].text, " • he/him");
         let done = header_nodes::leave().unwrap();
         assert_eq!((done.id, done.pronouns), (ID, true));
         assert_eq!(header_nodes::rendering(), None);
         // IrcColors' colour, nothing after the name; another message gets nothing.
-        let tinted = header_decor(&Tinted, ID);
+        let of = |id| header_nodes::Message {
+            id,
+            ..header_nodes::Message::default()
+        };
+        let tinted = header_decor(&Tinted, &of(ID));
         assert_eq!(tinted.tint, Some(0xff6666));
         assert!(tinted.pieces.is_empty());
-        assert!(header_decor(&Tinted, ID + 1).is_empty());
+        assert!(header_decor(&Tinted, &of(ID + 1)).is_empty());
         // A row whose message is not read gets a frame that asks nothing.
         let unknown = RenderCall {
             state: STATE + 0x1000,

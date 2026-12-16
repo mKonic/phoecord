@@ -12,6 +12,11 @@
 //!   plain one, so the tray keeps `tray.png` while the other states (connected, speaking, muted,
 //!   deafened) stay. The two states come from the locator ([`Tray`]).
 //!
+//! The detours go in right after the structural locators, before the rest of the loader's hooks
+//! (`entry.rs`), and then [`clear_shown`] takes off an overlay the client set before they were in:
+//! the client sets it again only when its unread count changes, so a badge drawn at start stayed
+//! until then (7medic, 2026-12-16, on 1.2.0: "hide badges" did nothing).
+//!
 //! Windows only. Off until `[plugins.no_system_badge] enabled = true`. Read when the client
 //! starts: a change needs a client restart. Not checked live (2.5.1).
 
@@ -46,7 +51,18 @@ pub const fn tray_state(state: u8, unread: u8, plain: u8) -> u8 {
 mod detour {
     use super::Tray;
     use crate::hook::{HookError, HookSet};
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    use windows_sys::core::{GUID, HRESULT};
 
     static OVERLAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
     static TRAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -107,10 +123,134 @@ mod detour {
         }
         Ok(())
     }
+
+    /// `CLSID_TaskbarList`, `{56FDF344-FD6D-11D0-958A-006097C9A090}`.
+    const CLSID_TASKBAR_LIST: GUID = GUID {
+        data1: 0x56FD_F344,
+        data2: 0xFD6D,
+        data3: 0x11D0,
+        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+    /// `IID_ITaskbarList3`, `{EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}`.
+    const IID_TASKBAR_LIST3: GUID = GUID {
+        data1: 0xEA1A_FB91,
+        data2: 0x9E28,
+        data3: 0x4B86,
+        data4: [0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF],
+    };
+    /// `ITaskbarList3`'s vtable slots used here: IUnknown's `Release`, ITaskbarList's
+    /// `HrInit` and `SetOverlayIcon` (IUnknown 3, ITaskbarList 5, ITaskbarList2 1, then nine of
+    /// ITaskbarList3 before it: slot 18, the `+0x90` the locator reads).
+    const SLOT_RELEASE: usize = 2;
+    const SLOT_HR_INIT: usize = 3;
+    const SLOT_SET_OVERLAY_ICON: usize = 18;
+
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type HrInit = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+    type SetOverlayIcon =
+        unsafe extern "system" fn(*mut c_void, HWND, *mut c_void, *const u16) -> HRESULT;
+
+    struct Windows {
+        pid: u32,
+        found: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: `lparam` is the `&mut Windows` `shown_windows` passed to `EnumWindows`.
+        let windows = unsafe { &mut *(lparam as *mut Windows) };
+        let mut pid = 0u32;
+        // SAFETY: plain Win32 calls on a window handle `EnumWindows` gave us.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == windows.pid
+                && IsWindowVisible(hwnd) != 0
+                && GetWindow(hwnd, GW_OWNER).is_null()
+            {
+                windows.found.push(hwnd);
+            }
+        }
+        1
+    }
+
+    /// This process's visible top-level windows without an owner: the ones with a taskbar button.
+    fn shown_windows() -> Vec<HWND> {
+        let mut windows = Windows {
+            // SAFETY: no arguments.
+            pid: unsafe { GetCurrentProcessId() },
+            found: Vec::new(),
+        };
+        // SAFETY: `visit` only uses `lparam` as the `Windows` that outlives this call.
+        unsafe { EnumWindows(Some(visit), &mut windows as *mut Windows as LPARAM) };
+        windows.found
+    }
+
+    /// Clears the overlay the client may have put on its taskbar buttons before the detour was
+    /// in: the client sets it again only when its unread count changes, so a badge drawn at start
+    /// (from its cache, or from `READY` while the structural locators ran) would stay. Each of
+    /// this process's windows gets `SetOverlayIcon(hwnd, NULL, NULL)` from a `TaskbarList` of
+    /// our own (the overlay is kept by the shell per window, not per instance). Returns how many
+    /// windows were cleared. Call it on a thread of our own: it initialises COM there.
+    pub fn clear_shown() -> Result<usize, String> {
+        let windows = shown_windows();
+        if windows.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: balanced with `CoUninitialize` below when it succeeds (S_OK or S_FALSE).
+        let init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        let result = clear_on(&windows);
+        if init >= 0 {
+            // SAFETY: the matching call for the successful `CoInitializeEx` above; the
+            // interface was released inside `clear_on`.
+            unsafe { CoUninitialize() };
+        }
+        result
+    }
+
+    fn clear_on(windows: &[HWND]) -> Result<usize, String> {
+        let mut list: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `list` receives an owned interface pointer on success.
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_TASKBAR_LIST,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_TASKBAR_LIST3,
+                &mut list,
+            )
+        };
+        if hr < 0 || list.is_null() {
+            return Err(format!(
+                "CoCreateInstance(TaskbarList) failed: 0x{:08X}",
+                hr as u32
+            ));
+        }
+        // SAFETY: `list` is a live `ITaskbarList3`; its first field is the vtable, whose slots
+        // are the documented order above. One reference is ours and released last.
+        unsafe {
+            let vtbl = *(list as *const *const usize);
+            let slot = |i: usize| *vtbl.add(i);
+            let release: Release = std::mem::transmute(slot(SLOT_RELEASE));
+            let hr_init: HrInit = std::mem::transmute(slot(SLOT_HR_INIT));
+            let set_overlay: SetOverlayIcon = std::mem::transmute(slot(SLOT_SET_OVERLAY_ICON));
+            let hr = hr_init(list);
+            if hr < 0 {
+                release(list);
+                return Err(format!("HrInit failed: 0x{:08X}", hr as u32));
+            }
+            let cleared = windows
+                .iter()
+                .filter(|&&hwnd| {
+                    set_overlay(list, hwnd, std::ptr::null_mut(), std::ptr::null()) >= 0
+                })
+                .count();
+            release(list);
+            Ok(cleared)
+        }
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use detour::prepare;
+pub use detour::{clear_shown, prepare};
 
 #[cfg(test)]
 mod tests {

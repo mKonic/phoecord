@@ -8,7 +8,7 @@ use crate::image::Image;
 
 use crate::{
     Found,
-    index::{Index, Isa, Op, Reg, Step, Value},
+    index::{Index, Op, Reg, Step, Value},
 };
 #[cfg(desktop_locators)]
 use crate::{
@@ -889,9 +889,12 @@ fn grow_one_size(grow: &Func<'_>) -> Option<u64> {
 }
 
 /// The item size the builder copies right after calling `grow`, where it
-/// inlines `Vec<MenuItem>::push` (Canary 2.0.101441): the call after
-/// `with_icon` is then the `RawVec::grow_one` it makes when the `Vec` is
-/// full, and there is no append helper for the menu hook to detour.
+/// inlines `Vec<MenuItem>::push` (Canary 2.0.101441, Stable 2.0.101652): the
+/// length register is set to the record size right after the call, whether
+/// a block-copy helper (Windows, macOS) then does the copy or the compiler
+/// inlined the whole 536-byte copy as straight-line stores with no call at
+/// all (Linux Stable 2.0.101652, issue #873) — the length set-up is the only
+/// part every build agrees on, so that is all this anchors on.
 #[cfg(desktop_locators)]
 fn inlined_push(ix: &Index<'_>, steps: &[Step], grow: usize) -> Option<u64> {
     const REACH: usize = 8;
@@ -902,18 +905,13 @@ fn inlined_push(ix: &Index<'_>, steps: &[Step], grow: usize) -> Option<u64> {
         .enumerate()
         .filter(|(_, step)| step.op == Op::Call(grow))
         .filter_map(|(at, _)| {
-            let after = &steps[at + 1..];
-            // Linux x86-64 calls libc's `memcpy` through its GOT slot (Stable 2.0.101652), which
-            // the index leaves unresolved: there the copy is that unresolved call.
-            let linux = ix.isa == (Isa::X86_64 { win64: false });
-            let copy = after.iter().take(REACH).position(|next| match next.op {
-                Op::Call(callee) => ix.is_block_copy(callee),
-                _ => linux && flow::calls(next),
-            })?;
-            after[..copy].iter().rev().find_map(|next| match next.op {
-                Op::Imm { reg, value } if reg == len && ITEM.contains(&value) => Some(value),
-                _ => None,
-            })
+            steps[at + 1..]
+                .iter()
+                .take(REACH)
+                .find_map(|next| match next.op {
+                    Op::Imm { reg, value } if reg == len && ITEM.contains(&value) => Some(value),
+                    _ => None,
+                })
         })
         .collect::<Vec<_>>();
     // Every push site must agree, and there must be a few.
@@ -1107,7 +1105,7 @@ fn builder_of(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
             .into_iter()
             .flat_map(|hit| ix.loads_of(hit..hit + 1))
             .filter_map(|(site, _)| ix.function(site))
-            .map(|func| func.start)
+            .flat_map(|func| key_getter_callers(ix, &func).unwrap_or_else(|| vec![func.start]))
             .collect::<Vec<_>>();
         found.sort_unstable();
         found.dedup();
@@ -1123,6 +1121,29 @@ fn builder_of(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
         found = builder_through_helpers(ix, &ids.iter().map(|id| loaders(id)).collect::<Vec<_>>());
     }
     one(&format!("the {what} menu builder"), &found)
+}
+
+/// The largest function taken for a translation key getter.
+#[cfg(desktop_locators)]
+const KEY_GETTER: usize = 0x40;
+
+/// macOS arm64 builds each translation key in a getter of its own (`adrp`/`add` of the key and
+/// its name, its hash in `x2`, `ret`), where x86-64 builds load the key inline in the builder:
+/// such a getter's callers are what loads the key. `None` for any other function.
+#[cfg(desktop_locators)]
+fn key_getter_callers(ix: &Index<'_>, func: &crate::index::Func<'_>) -> Option<Vec<usize>> {
+    if !matches!(ix.isa, crate::index::Isa::Aarch64)
+        || func.size() > KEY_GETTER
+        || !func.calls().is_empty()
+    {
+        return None;
+    }
+    let callers = func
+        .callers()
+        .iter()
+        .map(|caller| caller.start)
+        .collect::<Vec<_>>();
+    (!callers.is_empty()).then_some(callers)
 }
 
 /// 100825 builds part of the channel menu's rows in a helper the builder
@@ -1287,9 +1308,6 @@ fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
 /// place, so those row ids are what it is found by.
 #[cfg(desktop_locators)]
 pub fn user_menu_builder(ix: &Index<'_>) -> Found<usize> {
-    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
-        return Err("target context menus are x86-64 only".to_owned());
-    }
     target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])
 }
 
@@ -1311,9 +1329,6 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
 /// The user, channel and server menu builders, without [`TargetMenus::rows`].
 #[cfg(desktop_locators)]
 pub fn menu_builders(ix: &Index<'_>) -> Found<[usize; 3]> {
-    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
-        return Err("target context menus are x86-64 only".to_owned());
-    }
     let user = target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])?;
     let channel = target_menu(
         ix,
@@ -1423,8 +1438,11 @@ const KNOWN_ICONS: &[(&str, &str)] = &[
 #[cfg(desktop_locators)]
 pub fn menu_icon(ix: &Index<'_>, menu: &MessageMenu) -> Found<MenuIcon> {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+    if matches!(ix.isa, crate::index::Isa::Aarch64) {
+        return menu_icon_arm64(ix, menu);
+    }
     if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
-        return Err("menu icons are x86-64 only".to_owned());
+        return Err("menu icons are x86-64 and arm64 only".to_owned());
     }
     let decode = |start: usize| -> Found<Vec<iced_x86::Instruction>> {
         let func = ix.func(start)?;
@@ -1517,6 +1535,78 @@ pub fn menu_icon(ix: &Index<'_>, menu: &MessageMenu) -> Found<MenuIcon> {
     }
     let icon = MenuIcon {
         field: menu.layout.props + usize::try_from(offset).map_err(|err| err.to_string())?,
+        none: u16::MAX,
+        names: icon_names(ix.image)?,
+    };
+    if icon.field + 2 > menu.layout.size {
+        return Err(format!("the icon at {:#x} is past the record", icon.field));
+    }
+    check_icon_ids(ix, menu, &icon)?;
+    Ok(icon)
+}
+
+/// [`menu_icon`] on arm64 (macOS 2.0.101321), from the raw code: `with_icon` spills the icon
+/// and calls a core that stores it into the props (`ldrh w8, [x21]; strh w8, [x0, #0x1c8]`), and
+/// `props_new` fills that field with ones (`mov w10, #0xffff; strh w10, [x8, #0x1c8]`).
+#[cfg(desktop_locators)]
+fn menu_icon_arm64(ix: &Index<'_>, menu: &MessageMenu) -> Found<MenuIcon> {
+    /// `strh wT, [xN, #imm12 * 2]`, `xN` not `sp` or `x29`: `(T, offset)`.
+    fn strh(word: u32) -> Option<(u32, usize)> {
+        let rn = (word >> 5) & 0x1f;
+        (word & 0xffc0_0000 == 0x7900_0000 && rn != 31 && rn != 29)
+            .then(|| (word & 0x1f, ((word >> 10) & 0xfff) as usize * 2))
+    }
+    let words = |start: usize| -> Found<Vec<(usize, u32)>> {
+        let func = ix.func(start)?;
+        let code = ix
+            .image
+            .read(func.start, func.size())
+            .ok_or_else(|| format!("{start:#x} is not readable"))?;
+        Ok(code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (func.start + i * 4, u32::from_le_bytes(*w)))
+            .collect())
+    };
+    let props_size = menu.layout.props_size;
+    let in_props = |offset: usize| (8..props_size).contains(&offset);
+    let mut candidates = vec![menu.with_icon];
+    candidates.extend(ix.func(menu.with_icon)?.calls());
+    let mut fields = Vec::new();
+    for start in candidates {
+        for (_, word) in words(start)? {
+            if let Some((rt, offset)) = strh(word)
+                && rt != 31
+                && in_props(offset)
+            {
+                fields.push(offset);
+            }
+        }
+    }
+    fields.sort_unstable();
+    fields.dedup();
+    let [offset] = fields[..] else {
+        return Err(format!(
+            "MenuItem::with_icon stores {fields:x?} into the props"
+        ));
+    };
+    // `movz wT, #0xffff` or `movn wT, #0`: the register holds ones.
+    let ones = |word: u32, rt: u32| word == 0x529F_FFE0 | rt || word == 0x1280_0000 | rt;
+    let code = words(menu.props_new)?;
+    let fills = code.iter().enumerate().any(|(i, &(_, word))| {
+        strh(word).is_some_and(|(rt, at)| {
+            at == offset && code[..i].iter().any(|&(_, before)| ones(before, rt))
+        })
+    });
+    if !fills {
+        return Err(format!(
+            "MenuItemProps::new does not fill the icon at {offset:#x} with ones"
+        ));
+    }
+    let icon = MenuIcon {
+        field: menu.layout.props + offset,
         none: u16::MAX,
         names: icon_names(ix.image)?,
     };

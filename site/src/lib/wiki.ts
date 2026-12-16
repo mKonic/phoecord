@@ -92,7 +92,7 @@ export const WIKI: Record<Lang, Group[]> = {
                 ],
               },
             },
-            { note: "Status: 1.1.1 (released 15 December 2026). The network layer runs on today's Discord with 60+ plugins, WASM plugins load without a restart, and releases install and update themselves on Windows, macOS and Linux. On Discord Phoenix **Stable 2.0.101321** (the default, also Discord's early-access Phoenix) on Windows PhoeCord finds every hook from the client's own code and draws inside it: its settings section, themes, menu entries, chat bar buttons, toasts, plugin windows and many on-screen plugins; **Canary 2.0.101441** is supported with most hooks found. A newer Canary may start gate-only until it is supported. Since 1.0.0 the same UI layer runs in Discord Phoenix Stable 2.0.101321 on Linux, through the proxy (not on Linux yet: the in-process transport, the owner crown, streamer mode's automatic switch, CharacterCounter). CharacterCounter (off by default) works on Windows Stable only. The full check on every platform is task 2.5.1." },
+            { note: "Status: 1.2.0 (released 16 December 2026). The network layer runs on today's Discord with 60+ plugins, WASM plugins load without a restart, and releases install and update themselves on Windows, macOS and Linux. On Discord Phoenix **Stable 2.0.101321** (the default, also Discord's early-access Phoenix) on Windows PhoeCord finds every hook from the client's own code and draws inside it: its settings section, themes, menu entries, chat bar buttons, toasts, plugin windows and many on-screen plugins; **Canary 2.0.101441** is supported with most hooks found. A newer Canary may start gate-only until it is supported. Since 1.0.0 the same UI layer runs in Discord Phoenix Stable 2.0.101321 on Linux, through the proxy (not on Linux yet: the in-process transport, the owner crown, streamer mode's automatic switch, CharacterCounter). Since 1.2.0 Stable 2.0.101652 is supported on Windows (its message and channel menus do not show PhoeCord's entries yet; a fix is in progress), and the UI layer runs on macOS (Apple Silicon, Stable 2.0.101321). CharacterCounter (off by default) works on Windows Stable only. The full check on every platform is task 2.5.1." },
           ],
         },
         {
@@ -127,7 +127,7 @@ export const WIKI: Record<Lang, Group[]> = {
             { ul: [
               "Discord Phoenix: Stable 2.0.101321 (the default, also the early-access one) and Canary 2.0.101441, on Windows; Stable 2.0.101321 on Linux x86_64. Development builds are not supported.",
               "The ordinary (Electron) Discord Stable, PTB and Canary: network plugins only.",
-              "The UI layer (loader) runs in Phoenix on Windows and, since 1.0.0, on Linux (through the proxy); macOS (Apple Silicon) has the network layer in 1.1.1; its loader (settings page, themes and the first plugins) is in the release after 1.1.1.",
+              "The UI layer (loader) runs in Phoenix on Windows and, since 1.0.0, on Linux (through the proxy); macOS (Apple Silicon) has had the network layer since 1.1.1 and the loader (settings page, themes and the plugins found on arm64) since 1.2.0.",
               "On Linux, NSS `certutil` must be installed for the certificate to be trusted in Chromium-style stores.",
             ] },
           ],
@@ -292,7 +292,7 @@ export const WIKI: Record<Lang, Group[]> = {
               "Keys are Phoenix's own palette token names (749 of them, for example `background-base-lower`, `text-default`); a key that is not one is skipped and reported.",
               "Colours: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, and `oklch()`, `color-mix()` and `transparent`.",
               "A bad entry is skipped and reported; the rest of the theme loads.",
-              "Built-in themes: `default`, `light`, `high-contrast` (every text colour at least 7:1) and `midnight` (Midnight's palette by refact0r, MIT). Since 1.0.5 High Contrast (black) and Light (white) cover the whole window.",
+              "Built-in themes: `default`, `light`, `high-contrast` (every text colour at least 7:1) and `midnight` (Midnight by refact0r, MIT: its palette and, since 1.2.0, its layout as element rules: rounded islands, the small user panel, window control dots; use it with Discord's Appearance on Dark). Since 1.0.5 High Contrast (black) and Light (white) cover the whole window.",
               "Shipped themes update themselves: when a new PhoeCord ships a newer version of one and you have not edited the file, it is replaced on the next start. A theme you edited is left as it is (to get the new one, delete your copy or copy your changes into a new theme).",
               "Tokens every built-in sets include `background-base-low`, `background-base-lower`, `background-base-lowest`, `background-surface-high`, `text-default`, `text-muted`, `text-link`, `background-brand`, `status-online`, `status-warning` and `status-danger`, and the chat input, hover and selected row and panel tokens.",
               "A theme can also style Discord's own panels with CSS rules in an `[elements]` table (selectors by element ID, borders, radii, gaps, hidden parts, fonts): `docs/element-rules.md` in the repository. Windows Stable first.",
@@ -581,7 +581,7 @@ export const WIKI: Record<Lang, Group[]> = {
                 ],
               },
             },
-            { note: "Статус: 1.1.1 (вышла 15 декабря 2026). Сетевой слой работает на нынешнем Discord с 60+ плагинами, WASM-плагины загружаются без перезапуска, релизы ставятся и обновляются сами в Windows, macOS и Linux. В Discord Phoenix **Stable 2.0.101321** (по умолчанию, в том числе Phoenix раннего доступа от Discord) на Windows PhoeCord находит все хуки по коду самого клиента и рисует внутри него: свой раздел настроек, темы, пункты меню, кнопки в поле ввода, уведомления, окна плагинов и много экранных плагинов; **Canary 2.0.101441** поддерживается, большинство хуков находится. Более новый Canary может запускаться только с обходом, пока его не поддержат. С 1.0.0 тот же UI-слой работает в Discord Phoenix Stable 2.0.101321 на Linux, через прокси (в Linux пока нет: работы внутри процесса, короны владельца, автоматического переключения режима стримера, CharacterCounter). CharacterCounter (по умолчанию выключен) работает только в Windows Stable. Полная проверка на всех платформах это задача 2.5.1." },
+            { note: "Статус: 1.2.0 (вышла 16 декабря 2026). Сетевой слой работает на нынешнем Discord с 60+ плагинами, WASM-плагины загружаются без перезапуска, релизы ставятся и обновляются сами в Windows, macOS и Linux. В Discord Phoenix **Stable 2.0.101321** (по умолчанию, в том числе Phoenix раннего доступа от Discord) на Windows PhoeCord находит все хуки по коду самого клиента и рисует внутри него: свой раздел настроек, темы, пункты меню, кнопки в поле ввода, уведомления, окна плагинов и много экранных плагинов; **Canary 2.0.101441** поддерживается, большинство хуков находится. Более новый Canary может запускаться только с обходом, пока его не поддержат. С 1.0.0 тот же UI-слой работает в Discord Phoenix Stable 2.0.101321 на Linux, через прокси (в Linux пока нет: работы внутри процесса, короны владельца, автоматического переключения режима стримера, CharacterCounter). С 1.2.0 поддерживается Stable 2.0.101652 на Windows (в его меню сообщения и канала пунктов PhoeCord пока нет, исправление в работе), а UI-слой работает на macOS (Apple Silicon, Stable 2.0.101321). CharacterCounter (по умолчанию выключен) работает только в Windows Stable. Полная проверка на всех платформах это задача 2.5.1." },
           ],
         },
         {
@@ -616,7 +616,7 @@ export const WIKI: Record<Lang, Group[]> = {
             { ul: [
               "Discord Phoenix: Stable 2.0.101321 (по умолчанию, в том числе ранний доступ) и Canary 2.0.101441, на Windows; Stable 2.0.101321 на Linux x86_64. Сборки Development не поддерживаются.",
               "Обычный (Electron) Discord Stable, PTB и Canary: только сетевые плагины.",
-              "UI-слой (загрузчик) работает в Phoenix на Windows и с 1.0.0 на Linux (через прокси); на macOS (Apple Silicon) в 1.1.1 есть сетевой слой; загрузчик (страница настроек, темы и первые плагины) выйдет в релизе после 1.1.1.",
+              "UI-слой (загрузчик) работает в Phoenix на Windows и с 1.0.0 на Linux (через прокси); на macOS (Apple Silicon) сетевой слой есть с 1.1.1, а загрузчик (страница настроек, темы и плагины, найденные на arm64) с 1.2.0.",
               "В Linux должна быть установлена NSS `certutil`, чтобы сертификат считался доверенным в хранилищах уровня Chromium.",
             ] },
           ],
@@ -781,7 +781,7 @@ export const WIKI: Record<Lang, Group[]> = {
               "Ключи это настоящие имена токенов палитры Phoenix (их 749, например `background-base-lower`, `text-default`); ключ не из их числа пропускается с сообщением.",
               "Цвета: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, а также `oklch()`, `color-mix()` и `transparent`.",
               "Неверная запись пропускается с сообщением; остальная тема загружается.",
-              "Встроенные темы: `default`, `light`, `high-contrast` (каждый цвет текста контрастнее 7:1) и `midnight` (палитра Midnight от refact0r, MIT). С 1.0.5 High Contrast (чёрная) и Light (белая) закрашивают всё окно.",
+              "Встроенные темы: `default`, `light`, `high-contrast` (каждый цвет текста контрастнее 7:1) и `midnight` (Midnight от refact0r, MIT: палитра и с 1.2.0 раскладка через правила элементов: скруглённые острова, маленькая панель пользователя, точки кнопок окна; включайте при «Внешнем виде» Discord на «Тёмной»). С 1.0.5 High Contrast (чёрная) и Light (белая) закрашивают всё окно.",
               "Встроенные темы обновляются сами: если вышла новая версия темы и вы не правили файл, он заменяется при следующем запуске. Отредактированная вами тема остаётся как есть (чтобы получить новую, удалите свою копию или перенесите правки в новую тему).",
               "Каждая встроенная тема задаёт токены `background-base-low`, `background-base-lower`, `background-base-lowest`, `background-surface-high`, `text-default`, `text-muted`, `text-link`, `background-brand`, `status-online`, `status-warning`, `status-danger`, а также токены поля ввода, строк при наведении и выборе и панелей.",
               "Тема может и оформлять панели самого Discord CSS-правилами в таблице `[elements]` (селекторы по ID элемента, рамки, скругления, отступы, скрытые части, шрифты): `docs/element-rules.md` в репозитории. Сначала Windows Stable.",

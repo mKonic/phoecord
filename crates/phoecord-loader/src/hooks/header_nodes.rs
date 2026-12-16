@@ -24,12 +24,25 @@
 //! them out itself, so nothing here can hand GPUI an element it never prepaints (the
 //! `must call prepaint before paint` crash of 2026-12-16, RUNBOOK §2a).
 //!
-//! Which message: the row hook ([`super::row_ui`]) says which one it renders ([`enter`] before
-//! the client's render, [`leave`] after), as Sunbird's row detour does, on that thread. A header
-//! built with no row rendering on the thread gets nothing, and is logged once.
+//! Which message: the function that builds a message's header and body (sigs' `body_colors`,
+//! `hooks::body_tint`'s target) says which one it builds ([`building`], [`message_at`]), with
+//! the author read off the message itself ([`read_message`], sigs' `message_author`). The row hook
+//! ([`super::row_ui`]) still says which one it renders ([`enter`] before the client's render,
+//! [`leave`] after), as Sunbird's row detour does, on that thread; the innermost frame is used.
+//!
+//! Live on Stable 2.0.101321 (2026-12-16) IrcColors coloured no name, in DMs too, and logged
+//! nothing: the colour was asked of the loader's names model by message id, which knows only the
+//! authors of gateway messages (`MESSAGE_CREATE`), as the REST histories are streamed past the
+//! loader there (`http_poll: not read in-process`). Every message loaded from a channel's history
+//! had no known author, so no colour. The author is now read off the message being built, and
+//! the model is only a fallback. A header built with no frame on its thread gets nothing, and is
+//! logged once; so are the first colour applied and the first message left without one.
 
+use super::abi::Memory;
+use crate::ui::context_menu::plausible_snowflake;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The name calls or the producers are hooked: the row hook leaves the header to this module.
@@ -79,8 +92,85 @@ pub struct Piece {
 pub struct Decor {
     /// IrcColors' colour for the name, `0xRRGGBB`.
     pub tint: Option<u32>,
+    /// The client's own name colour (a role colour) wins where it has one: IrcColors'
+    /// `applyColorOnlyToUsersWithoutColor`.
+    pub keep_client_color: bool,
     /// What goes after the name, in order.
     pub pieces: Vec<Piece>,
+    /// The author the colour is for, for the log.
+    pub author: Option<u64>,
+}
+
+/// The message a header is built for, as known on this thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    /// Its id (`0`: not known, which gets nothing).
+    pub id: u64,
+    /// Its author's user id, read off the message ([`read_message`]).
+    pub author: Option<u64>,
+    /// Its server (`Some(None)`: a DM), read off the message.
+    pub guild: Option<Option<u64>>,
+}
+
+/// Where the message the header builder is given keeps what [`read_message`] reads, from sigs'
+/// `body_colors` and `message_author`: all offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageLayout {
+    /// The `Message` in the builder's first argument (its `Rc` allocation: past the counts).
+    pub message: usize,
+    pub message_id: usize,
+    /// An `Option<u64>`: a word tag (`1` for `Some`), then the id.
+    pub guild_id: usize,
+    /// The author's `Rc<User>` pointer.
+    pub author: usize,
+    /// The `User` in the author's allocation.
+    pub user: usize,
+    pub user_id: usize,
+}
+
+/// Reads the message at `arg` (the header builder's first argument) as `layout` says; `None`
+/// when its id is not a snowflake. An author or server that does not read as one is left
+/// unknown.
+pub fn read_message(memory: &impl Memory, arg: usize, layout: &MessageLayout) -> Option<Message> {
+    let message = arg.checked_add(layout.message)?;
+    let id = memory.word(message.checked_add(layout.message_id)?)? as u64;
+    if !plausible_snowflake(id) {
+        return None;
+    }
+    let author = memory
+        .word(message.checked_add(layout.author)?)
+        .filter(|&rc| rc != 0)
+        .and_then(|rc| memory.word(rc.checked_add(layout.user)?.checked_add(layout.user_id)?))
+        .map(|user| user as u64)
+        .filter(|&user| plausible_snowflake(user));
+    let guild_at = message.checked_add(layout.guild_id)?;
+    let guild = match memory.word(guild_at) {
+        Some(0) => Some(None),
+        Some(1) => memory
+            .word(guild_at.checked_add(8)?)
+            .map(|g| g as u64)
+            .filter(|&g| plausible_snowflake(g))
+            .map(Some),
+        _ => None,
+    };
+    Some(Message { id, author, guild })
+}
+
+/// Where messages are read for [`building`]; unset where sigs missed either layout.
+static LAYOUT: OnceLock<MessageLayout> = OnceLock::new();
+
+/// Lets [`message_at`] read the messages the header builder is given.
+pub fn set_message_layout(layout: MessageLayout) {
+    let _ = LAYOUT.set(layout);
+}
+
+/// Pieces with the pronouns went after a name in this run (by any frame).
+static PRONOUNS_PLACED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the pronouns went after a name in this run: the row hook then draws no line for
+/// them under a message.
+pub fn pronouns_placed() -> bool {
+    PRONOUNS_PLACED.load(Ordering::Relaxed)
 }
 
 impl Decor {
@@ -147,9 +237,10 @@ pub struct Done {
     pub tinted: bool,
 }
 
-/// The row rendering on this thread.
+/// The row rendering, or the message being built, on this thread.
 struct Frame {
     done: Done,
+    message: Message,
     /// Asked for at the first header call of the render.
     decor: Option<Decor>,
 }
@@ -162,12 +253,21 @@ thread_local! {
 /// The row of message `id` starts rendering on this thread (`0`: a row whose message is not
 /// known, which gets nothing).
 pub fn enter(id: u64) {
+    enter_message(Message {
+        id,
+        ..Message::default()
+    });
+}
+
+/// Message `message` starts being built (or rendered) on this thread.
+pub fn enter_message(message: Message) {
     FRAMES.with(|f| {
         f.borrow_mut().push(Frame {
             done: Done {
-                id,
+                id: message.id,
                 ..Done::default()
             },
+            message,
             decor: None,
         })
     });
@@ -180,22 +280,66 @@ pub fn leave() -> Option<Done> {
         .map(|frame| frame.done)
 }
 
+/// Ends the frame [`enter_message`] started for a build, handing what its header got to the
+/// frame around it when that is the same message's row render (so the row hook still learns it).
+fn leave_build() {
+    FRAMES.with(|f| {
+        let mut frames = f.borrow_mut();
+        let Some(done) = frames.pop().map(|frame| frame.done) else {
+            return;
+        };
+        if let Some(outer) = frames.last_mut().filter(|outer| outer.done.id == done.id) {
+            outer.done.appended |= done.appended;
+            outer.done.pronouns |= done.pronouns;
+            outer.done.tinted |= done.tinted;
+        }
+    });
+}
+
+/// Runs `build` (the client's header and body builder, building `message`) inside a frame of
+/// its own; the frame ends even if `build` unwinds.
+pub fn building<R>(message: Message, build: impl FnOnce() -> R) -> R {
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            leave_build();
+        }
+    }
+    enter_message(message);
+    let _end = End;
+    build()
+}
+
+/// The message at the header builder's first argument `arg`, read with `memory`, where the
+/// header hooks are in and the message layout was found: what [`building`] is given.
+pub fn message_at(memory: &impl Memory, arg: usize) -> Option<Message> {
+    if !on() {
+        return None;
+    }
+    read_message(memory, arg, LAYOUT.get()?)
+}
+
 /// The message the innermost row on this thread renders, if known.
 pub fn rendering() -> Option<u64> {
+    current().map(|message| message.id)
+}
+
+/// The message the innermost frame on this thread is for, if its id is known.
+pub fn current() -> Option<Message> {
     FRAMES.with(|f| {
         f.borrow()
             .last()
-            .map(|frame| frame.done.id)
-            .filter(|&id| id != 0)
+            .map(|frame| frame.message)
+            .filter(|message| message.id != 0)
     })
 }
 
-/// The innermost row's decor, asked of `decorate` once per render; `None` with no row rendering.
+/// The innermost frame's decor, asked of `decorate` once per frame; `None` with no frame.
 fn with_decor<R>(
-    decorate: &dyn Fn(u64) -> Decor,
+    decorate: &dyn Fn(&Message) -> Decor,
     f: impl FnOnce(&mut Done, &mut Decor) -> R,
 ) -> Option<R> {
-    let id = rendering()?;
+    let message = current()?;
     // Asked outside the borrow: the plugins' models take their own locks.
     let fresh = FRAMES.with(|frames| {
         frames
@@ -203,50 +347,84 @@ fn with_decor<R>(
             .last()
             .is_some_and(|frame| frame.decor.is_none())
     });
-    let asked = fresh.then(|| decorate(id));
+    let asked = fresh.then(|| decorate(&message));
     FRAMES.with(|frames| {
         let mut frames = frames.borrow_mut();
         let frame = frames.last_mut()?;
         if let Some(asked) = asked {
             frame.decor = Some(asked);
         }
-        let Frame { done, decor } = frame;
+        let Frame { done, decor, .. } = frame;
         Some(f(done, decor.get_or_insert_with(Decor::default)))
     })
 }
 
-/// The colour the name producer is given in place of `color` for the row rendering on this
-/// thread: IrcColors' colour (into `slot`, which outlives the call) or `color` as it was.
+/// What [`name_color`] did with one name, for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    /// No message frame on this thread.
+    NoFrame,
+    /// The client's colour kept: `author` (if known) gets none.
+    Kept { message: u64, author: Option<u64> },
+    /// IrcColors' colour given.
+    Tinted {
+        message: u64,
+        author: Option<u64>,
+        rgb: u32,
+    },
+}
+
+/// The colour the name producer is given in place of `color` for the message of the innermost
+/// frame on this thread: IrcColors' colour (into `slot`, which outlives the call) or `color` as
+/// it was. `client_colored`: the client gives the name a colour of its own (`color`'s tag set).
 pub fn name_color(
-    decorate: &dyn Fn(u64) -> Decor,
+    decorate: &dyn Fn(&Message) -> Decor,
     color: *const NameColor,
+    client_colored: bool,
     slot: &mut NameColor,
-) -> *const NameColor {
-    let tint = with_decor(decorate, |done, decor| {
-        let tint = decor.tint?;
-        done.tinted = true;
-        Some(tint)
-    })
-    .flatten();
-    match tint {
-        Some(rgb) => {
-            *slot = NameColor::rgb(rgb);
-            slot
+) -> (*const NameColor, Named) {
+    let named = with_decor(decorate, |done, decor| {
+        let tint = decor
+            .tint
+            .filter(|_| !(decor.keep_client_color && client_colored));
+        match tint {
+            Some(rgb) => {
+                done.tinted = true;
+                Named::Tinted {
+                    message: done.id,
+                    author: decor.author,
+                    rgb,
+                }
+            }
+            None => Named::Kept {
+                message: done.id,
+                author: decor.author,
+            },
         }
-        None => color,
+    })
+    .unwrap_or(Named::NoFrame);
+    match named {
+        Named::Tinted { rgb, .. } => {
+            *slot = NameColor::rgb(rgb);
+            (slot, named)
+        }
+        _ => (color, named),
     }
 }
 
 /// The pieces to append after the name now: the innermost row's, the first time its header adds
 /// the name (a second name call in the same render, another header, gets none). Empty with no row
 /// rendering.
-pub fn take_pieces(decorate: &dyn Fn(u64) -> Decor) -> Vec<Piece> {
+pub fn take_pieces(decorate: &dyn Fn(&Message) -> Decor) -> Vec<Piece> {
     with_decor(decorate, |done, decor| {
         if done.appended || decor.pieces.is_empty() {
             return Vec::new();
         }
         done.appended = true;
         done.pronouns = decor.pieces.iter().any(|p| p.pronouns);
+        if done.pronouns {
+            PRONOUNS_PLACED.store(true, Ordering::Relaxed);
+        }
         std::mem::take(&mut decor.pieces)
     })
     .unwrap_or_default()
@@ -311,7 +489,9 @@ pub use install::{Decorate, Found, prepare};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod install {
-    use super::{ChildNodeFn, Decor, NameColor, NodeFns, append, name_color, take_pieces};
+    use super::{
+        ChildNodeFn, Decor, Message, NameColor, Named, NodeFns, append, name_color, take_pieces,
+    };
     use crate::hook::{HookError, HookSet};
     use crate::hooks::guard::{Breaker, LogFn};
     use std::ffi::c_void;
@@ -319,7 +499,7 @@ mod install {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     /// What a message's header gets, from its id.
-    pub type Decorate = Box<dyn Fn(u64) -> Decor + Send + Sync>;
+    pub type Decorate = Box<dyn Fn(&Message) -> Decor + Send + Sync>;
 
     /// The located functions, as absolute addresses.
     #[derive(Clone, Debug)]
@@ -369,6 +549,8 @@ mod install {
     const LOG_APPENDED: u32 = 1;
     const LOG_TINTED: u32 = 2;
     const LOG_NO_ROW: u32 = 4;
+    const LOG_PRODUCER_NO_FRAME: u32 = 8;
+    const LOG_KEPT: u32 = 16;
 
     fn once(state: &State, bit: u32, line: impl FnOnce() -> String) {
         if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
@@ -467,7 +649,7 @@ mod install {
             &state.log,
             || row,
             || {
-                if super::rendering().is_none() {
+                if super::current().is_none() {
                     once(state, LOG_NO_ROW, || {
                         "message header: a name was added with no message row rendering on its thread; nothing goes after it (send this line)".to_owned()
                     });
@@ -520,15 +702,40 @@ mod install {
             tag: 0,
             hsla: [0.0; 4],
         };
-        let given = state.breaker.guard(
+        // SAFETY: the producer reads the same tag byte first (`cmp byte [arg3], 0`): the
+        // client's `Option<Hsla>` for the name, live for the call.
+        let client_colored = !color.is_null() && unsafe { color.cast::<u8>().read() } != 0;
+        let (given, named) = state.breaker.guard(
             &state.log,
-            || color,
-            || name_color(&*state.decorate, color, &mut slot),
+            || (color, Named::NoFrame),
+            || name_color(&*state.decorate, color, client_colored, &mut slot),
         );
-        if !std::ptr::eq(given, color) {
-            once(state, LOG_TINTED, || {
-                "message header: the author's name coloured (IrcColors)".to_owned()
-            });
+        let who = |author: Option<u64>| author.map_or("not known".to_owned(), |a| a.to_string());
+        match named {
+            Named::Tinted {
+                message,
+                author,
+                rgb,
+            } => once(state, LOG_TINTED, || {
+                format!(
+                    "message header: IrcColors: first name coloured (message {message}, user {}, #{rgb:06x}{})",
+                    who(author),
+                    if client_colored {
+                        ", over the client's colour"
+                    } else {
+                        ""
+                    }
+                )
+            }),
+            Named::Kept { message, author } => once(state, LOG_KEPT, || {
+                format!(
+                    "message header: IrcColors: first name left in the client's colour (message {message}, user {}, client colour {client_colored}; send this line if names stay plain)",
+                    who(author)
+                )
+            }),
+            Named::NoFrame => once(state, LOG_PRODUCER_NO_FRAME, || {
+                "message header: IrcColors: a name was made with no message known on its thread; it keeps the client's colour (send this line)".to_owned()
+            }),
         }
         // SAFETY: the producer's own arguments, the colour swapped for one of the same layout
         // that outlives the call.
@@ -572,15 +779,23 @@ mod tests {
         assert_eq!(red.hsla, [0.0, 1.0, 0.5, 1.0]);
     }
 
-    fn decor(id: u64) -> Decor {
-        match id {
+    fn decor(message: &Message) -> Decor {
+        match message.id {
             7 => Decor {
                 tint: Some(0x00FF00),
                 pieces: pieces([("⏱", 0xFFFFFF)], Some("she/her")),
+                ..Decor::default()
             },
             8 => Decor {
                 tint: Some(0x0000FF),
-                pieces: Vec::new(),
+                ..Decor::default()
+            },
+            // The author as read off the message, with the client's role colour kept.
+            9 => Decor {
+                tint: message.author.map(|a| a as u32 & 0xFF_FFFF),
+                keep_client_color: true,
+                author: message.author,
+                ..Decor::default()
             },
             _ => Decor::default(),
         }
@@ -592,14 +807,13 @@ mod tests {
     fn nothing_without_a_row_rendering() {
         let client = NameColor::rgb(0x123456);
         let mut slot = NameColor::rgb(0);
-        assert!(std::ptr::eq(
-            name_color(&decor, &client, &mut slot),
-            &client
-        ));
+        let (given, named) = name_color(&decor, &client, true, &mut slot);
+        assert!(std::ptr::eq(given, &client));
+        assert_eq!(named, Named::NoFrame);
         assert!(take_pieces(&decor).is_empty());
         enter(0);
         assert!(std::ptr::eq(
-            name_color(&decor, &client, &mut slot),
+            name_color(&decor, &client, true, &mut slot).0,
             &client
         ));
         assert!(take_pieces(&decor).is_empty());
@@ -612,18 +826,27 @@ mod tests {
     #[test]
     fn a_render_colours_the_name_and_appends_once() {
         let asked = RefCell::new(0);
-        let decorate = |id| {
+        let decorate = |message: &Message| {
             *asked.borrow_mut() += 1;
-            decor(id)
+            decor(message)
         };
         let client = NameColor::rgb(0x123456);
         let mut slot = NameColor::rgb(0);
         enter(7);
-        let given = name_color(&decorate, &client, &mut slot);
+        let (given, named) = name_color(&decorate, &client, true, &mut slot);
         assert!(std::ptr::eq(given, &slot));
+        assert_eq!(
+            named,
+            Named::Tinted {
+                message: 7,
+                author: None,
+                rgb: 0x00FF00
+            }
+        );
         assert_eq!(slot, NameColor::rgb(0x00FF00));
         let first = take_pieces(&decorate);
         assert_eq!(first.len(), 2);
+        assert!(pronouns_placed());
         assert!(take_pieces(&decorate).is_empty());
         // The plugins were asked once for the whole render.
         assert_eq!(*asked.borrow(), 1);
@@ -646,7 +869,7 @@ mod tests {
         enter(8);
         let client = NameColor::rgb(0x123456);
         let mut slot = NameColor::rgb(0);
-        name_color(&decor, &client, &mut slot);
+        name_color(&decor, &client, false, &mut slot);
         assert_eq!(slot, NameColor::rgb(0x0000FF));
         assert!(take_pieces(&decor).is_empty());
         assert_eq!(
@@ -656,6 +879,130 @@ mod tests {
         assert_eq!(rendering(), Some(7));
         assert_eq!(take_pieces(&decor).len(), 2);
         assert_eq!(leave().map(|d| d.id), Some(7));
+    }
+
+    const ID: u64 = 1_581_718_965_431_050_363;
+    const USER: u64 = 1_219_803_151_180_370_021;
+    const GUILD: u64 = 1_351_985_038_102_630_413;
+
+    /// A build of the header (Stable 2.0.101321's builder runs where no row render is around
+    /// it, or inside one) gets the author read off its message; its frame ends with the build
+    /// and hands what it did to the same message's row frame around it.
+    #[test]
+    fn a_build_frame_carries_the_author_and_ends_with_the_build() {
+        let client = NameColor::rgb(0x123456);
+        let mut slot = NameColor::rgb(0);
+        let message = Message {
+            id: 9,
+            author: Some(USER),
+            guild: Some(None),
+        };
+        // No row around it: the build's own frame is enough.
+        let named = building(message, || {
+            assert_eq!(current(), Some(message));
+            name_color(&decor, &client, false, &mut slot).1
+        });
+        assert_eq!(
+            named,
+            Named::Tinted {
+                message: 9,
+                author: Some(USER),
+                rgb: USER as u32 & 0xFF_FFFF
+            }
+        );
+        assert_eq!(current(), None);
+        // The client's role colour wins where IrcColors is told to keep it.
+        let (given, named) = building(message, || name_color(&decor, &client, true, &mut slot));
+        assert!(std::ptr::eq(given, &client));
+        assert_eq!(
+            named,
+            Named::Kept {
+                message: 9,
+                author: Some(USER)
+            }
+        );
+        // Inside the same message's row render, the row learns the colour.
+        enter(9);
+        building(message, || name_color(&decor, &client, false, &mut slot));
+        assert_eq!(leave().map(|d| d.tinted), Some(true));
+        // The frame ends when the build unwinds.
+        let unwound = std::panic::catch_unwind(|| building(message, || panic!("client")));
+        assert!(unwound.is_err());
+        assert_eq!(current(), None);
+    }
+
+    /// Memory as `(address, word)` pairs.
+    struct Words(Vec<(usize, u64)>);
+
+    impl Memory for Words {
+        fn read(&self, addr: usize, buf: &mut [u8]) -> bool {
+            let Some(&(_, word)) = self.0.iter().find(|(at, _)| *at == addr) else {
+                return false;
+            };
+            if buf.len() != 8 {
+                return false;
+            }
+            buf.copy_from_slice(&word.to_le_bytes());
+            true
+        }
+    }
+
+    /// Stable 2.0.101321's layout: the builder's first argument is the message's `Rc`
+    /// allocation, the message 0x10 into it.
+    const LAYOUT_101321: MessageLayout = MessageLayout {
+        message: 0x10,
+        message_id: 0x1e8,
+        guild_id: 0,
+        author: 0x1d0,
+        user: 0x10,
+        user_id: 0x28,
+    };
+
+    #[test]
+    fn the_message_is_read_with_its_author_and_server() {
+        let arg = 0x1000;
+        let msg = arg + 0x10;
+        let rc = 0x9000;
+        let dm = Words(vec![
+            (msg + 0x1e8, ID),
+            (msg, 0),
+            (msg + 0x1d0, rc as u64),
+            (rc + 0x38, USER),
+        ]);
+        assert_eq!(
+            read_message(&dm, arg, &LAYOUT_101321),
+            Some(Message {
+                id: ID,
+                author: Some(USER),
+                guild: Some(None)
+            })
+        );
+        let server = Words(vec![
+            (msg + 0x1e8, ID),
+            (msg, 1),
+            (msg + 8, GUILD),
+            (msg + 0x1d0, rc as u64),
+            (rc + 0x38, USER),
+        ]);
+        assert_eq!(
+            read_message(&server, arg, &LAYOUT_101321).map(|m| m.guild),
+            Some(Some(Some(GUILD)))
+        );
+        // No author pointer, an odd tag: those are left unknown, the id is enough for a frame.
+        let bare = Words(vec![(msg + 0x1e8, ID), (msg, 7), (msg + 0x1d0, 0)]);
+        assert_eq!(
+            read_message(&bare, arg, &LAYOUT_101321),
+            Some(Message {
+                id: ID,
+                author: None,
+                guild: None
+            })
+        );
+        // Not a message: no frame.
+        assert_eq!(
+            read_message(&Words(vec![(msg + 0x1e8, 42)]), arg, &LAYOUT_101321),
+            None
+        );
     }
 
     thread_local! {

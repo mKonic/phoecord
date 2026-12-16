@@ -320,7 +320,7 @@ white = "hsla(220, 15%, 10%, 1)"
 # | --top-bar-title-position | off | n/a: the titlebar position hides the title |
 # | --subtle-top-bar-title | off | n/a (off) |
 # | --custom-window-controls | on | yes: 14px dots, idle/online/dnd colours, dimmed on hover (opacity 0.7 for brightness(0.7)); no press shrink (transform) |
-# | --window-control-size | 14px | yes: 14px dots, 28px buttons |
+# | --window-control-size | 14px | yes: 14px dots in Phoenix's own 32px buttons (their click areas stay under the dots) |
 # | --custom-dms-icon | custom | yes: Discord's logo hidden, a moon drawn in its place |
 # | --dms-icon-svg-url | Font Awesome 5 solid moon | yes: the same Font Awesome moon, as a glyph (fonts/MidnightMoon.ttf): element rules draw no SVG masks |
 # | --dms-icon-svg-size | 90% | yes: 23px, 90% of 65% of the 40px button |
@@ -338,8 +338,8 @@ white = "hsla(220, 15%, 10%, 1)"
 # | --blur-amount | 12px | n/a (blur off) |
 # | --bg-floating | var(--bg-3) | n/a (blur off) |
 # | --custom-chatbar | off | yes: the chat bar stays inside the chat's panel, rounded 12px |
-# | --chatbar-height | 47px | no: which of the composer's containers holds its height is not known; Phoenix's own height is kept |
-# | --small-user-panel | on | yes: the user panel's panel sits under the channel list only, the server list runs to the bottom |
+# | --chatbar-height | 47px | no: which of the composer's containers holds its height is not known; Phoenix's own height is kept, its box 4px from the chat island's edges |
+# | --small-user-panel | on | yes, as far as Phoenix allows: the server list runs to the bottom; the user panel is a card in the channel list island's foot (a rule cannot read its height, so the island cannot end above it) |
 # | --colors | on | yes: [colors] above |
 # | --text-0 ... --text-5, --bg-1 ... --bg-4, --hover, --active, --active-2, --message-hover | hsl values | yes: [colors] above (the importer's mapping) |
 # | --accent-1 ... --accent-5, --accent-new | the blues | yes: [colors] above |
@@ -389,11 +389,15 @@ css = '''
 #app-body > div:not([id]),
 #app-body > div:not([id]) > div:not([id]),
 #app-body > div:not([id]) > div:not([id]) > div:not([id]) { background-tint: #00000000; }
+/* Phoenix frames the column right of the server list with its own line and a rounded top-left
+   corner; between Midnight's islands that line ran down the gap (left of the channel list). */
+#app-body > div:not([id]),
+#app-body > div:not([id]) > div:not([id]) { border-width: 0; }
 
 /* Top bar: --top-bar-height = --gap. Its buttons move to the channel header
    (--top-bar-button-position: titlebar): the title bar becomes the right end of the header's
-   panel, --top-bar-right-margin (146px) wide, the room Midnight keeps there for the inbox and
-   the window controls; back/forward and the title are hidden. */
+   panel, 240px wide (Midnight's --top-bar-right-margin: the room for the inbox, the help button
+   and the window controls); back/forward and the title are hidden. */
 #workspace > #app-title { height: 12px; min-height: 12px; max-height: 12px; padding: 0; background: var(--app-frame-background); }
 #app-title > #title-bar-strip { display: none; }
 #frame-drag { height: 12px; max-height: 12px; }
@@ -401,7 +405,7 @@ css = '''
     position: absolute;
     top: 12px;
     right: 12px;
-    width: 146px;
+    width: 240px;
     height: 50px;
     padding: 0 0 0 5px;
     gap: 8px;
@@ -414,19 +418,29 @@ css = '''
     border-radius: 0 16px 16px 0;
 }
 #title-bar #app-title, #nav-back, #nav-forward { display: none; }
+/* The inbox and help buttons: Phoenix pins their row 103px (logical) from the title bar's right
+   end, room for its own window controls, which in a 146px bar put the inbox outside the bar's
+   left edge and cut the help button in half. They sit left of the window controls instead,
+   centred in the 50px band (their row is 32px high): the controls' block ends 177px from the
+   window's right edge (59 + 118, below), so the row ends 181px from it (169px from the bar's
+   right end) and is 60px wide, which leaves the bar 8px at its left (240 = 181 + 60 + 8 - 12
+   + 3). The title bar's two other pinned rows (the hidden title, back and forward) take the same
+   place with nothing in them shown. */
+#title-bar > div:not([id]) { top: 9px; right: 169px; }
 
-/* Window controls (--custom-window-controls: on, --window-control-size: 14px): three dots at
-   the header's right end, 28px apart. */
-#window-controls { position: absolute; top: 21px; right: 21px; width: 84px; height: 32px; padding: 0; gap: 0; }
-#window-controls > div { padding: 0; gap: 0; }
-#win-minimize, #win-maximize, #win-close {
-    width: 28px;
-    height: 32px;
-    padding: 0;
-    align-items: center;
-    justify-content: center;
-    background-tint: #00000000;
-}
+/* Window controls (--custom-window-controls: on, --window-control-size: 14px): a dot in each of
+   Phoenix's own buttons, in the header's right end. Where a click on them lands is not where the
+   rules lay the buttons out: Windows asks Phoenix's caption hit test, and its close, maximize and
+   minimize areas stay where Phoenix's own layout put them, whatever an element rule moves (checked
+   live on Stable 2.0.101321, maximized: at right 19px the green dot gave "Close", the yellow one
+   Snap layouts, the red one nothing; hiding the divider changed nothing). So the dots are moved
+   onto those areas instead: the block, untouched inside (Phoenix's 94px (logical) row, 118px
+   here: the divider and three 32px buttons), sits 59px from the window's right edge, which put
+   red on Close and green on maximize live. The dots are 32px apart; the 32px row is 21px down,
+   centred in the 50px band. The divider keeps its room, unseen. */
+#window-controls { position: absolute; top: 21px; right: 59px; }
+#window-controls > div > div:not([id]) { opacity: 0; }
+#win-minimize, #win-maximize, #win-close { align-items: center; justify-content: center; background-tint: #00000000; }
 #win-minimize svg, #win-maximize svg, #win-close svg { display: none; }
 #win-minimize::after, #win-maximize::after, #win-close::after { content: ""; width: 14px; height: 14px; border-radius: 7px; }
 #win-minimize::after { background: var(--idle); }
@@ -434,50 +448,89 @@ css = '''
 #win-close::after { background: var(--dnd); }
 #win-minimize:hover, #win-maximize:hover, #win-close:hover { opacity: 0.7; }
 
-/* Server list: a panel the height of the window (--small-user-panel: on), as wide as a 40px
-   server icon and 12px on each side (--custom-guild-list-width, 66px). */
-#rail-nav {
-    width: 66px;
-    min-width: 66px;
-    max-width: 66px;
-    margin: 0 0 12px 12px;
+/* Server list: an island the height of the window (--small-user-panel: on), a gap from the
+   window's left and bottom edges. Phoenix's rail is 64px (logical) wide, 80px in theme pixels,
+   and lays its 40px icons out in rows of that width: a narrower rail (Midnight's 66px) left the
+   icons and the moon off centre and cut by the channel list's island. So the rail keeps Phoenix's
+   width; only the 12px gap moves it, and the channel list with it. Phoenix also ends the rail
+   above its user panel, at the panel's height, which a rule cannot follow, so the island is drawn
+   by #app-body::before, from the top bar to a gap above the window's bottom, and the rail is
+   see-through on it. */
+#rail-nav { margin: 0 0 0 12px; background-tint: #00000000; border-width: 0; }
+#rail, #rail-list { background-tint: #00000000; }
+#rail-list { padding-bottom: 12px; }
+/* The rail's own decorations: the line at its right edge (Phoenix's separator from the channel
+   list, which ran down the gap) and the backing of its bottom fade. */
+#rail-nav > div:not([id]) { background-tint: #00000000; border-width: 0; }
+#app-body::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 12px;
+    bottom: 12px;
+    width: 80px;
     background: var(--panel);
     border: var(--border-thickness) solid var(--border-subtle);
     border-radius: 16px;
 }
-#rail, #rail-list { background-tint: #00000000; }
-#rail-list { padding-top: 12px; padding-bottom: 12px; }
 
 /* The DMs button's moon (--custom-dms-icon: custom): Discord's logo hidden, and the moon glyph
-   (U+F186 of fonts/MidnightMoon.ttf, between the quotes) in its place. */
+   (U+F186 of fonts/MidnightMoon.ttf, between the quotes) in its place.
+   Its tile sits 12px under the server list island's top (Midnight's --custom-guild-list-padding),
+   centred in the 80px rail. A margin cannot move it: #home is the first row of Phoenix's rail
+   list, which lays each row out on its own (as a layout root, whose margins the layout engine
+   leaves out), and #home-face is the root of a Leaf element; the rail list's own padding is not
+   read either. So #home takes the 12px as padding (its 40px row grows to 52px, and the rows under
+   it move down with it), and its absolute children (the selected pill, the tooltip's and hover's
+   areas) start 12px down too. #home-face is no flex box (its alignment does nothing), so the moon
+   is placed: the glyph's advance is 1em and its ink spans the font's ascent and descent (448 and
+   64 of 512 units), so a 19px box at 10.5px is the 40px tile's centre. */
 #home-face > div { display: none; }
 #home-face::icon { color: #00000000; }
-#home { margin-top: 4px; }
-#home-face { align-items: center; justify-content: center; color: var(--dms-icon-color-before); background: var(--background-mod-normal); border-radius: 12px; }
+#home { height: 52px; min-height: 52px; padding-top: 12px; }
+#home > NativeHalfPill > div { top: 12px; height: 40px; }
+#home > #mana-tooltip-hover { top: 12px; }
+#home > HoverRegion > #hover { top: 12px; height: 40px; }
+#home-face { color: var(--dms-icon-color-before); background: var(--background-mod-normal); border-radius: 12px; }
 #home-face:hover { color: var(--dms-icon-color-after); }
-#home-face::before { content: ""; font-family: "Midnight Moon"; font-size: 19px; line-height: 19px; }
+#home-face::before { content: ""; position: absolute; top: 10.5px; left: 10.5px; width: 19px; height: 19px; font-family: "Midnight Moon"; font-size: 19px; line-height: 19px; }
 
-/* Channel list (with the server's name or the DM search on top): a panel that ends a gap above
-   the user panel (58px high). */
-#sidebar-nav { padding: 0 12px 82px 12px; background-tint: #00000000; }
+/* Channel list (with the server's name or the DM search on top): an island from the top bar to a
+   gap above the window's bottom, with the user panel in its foot. Phoenix's user panel grows (a
+   quest card, a voice call's panel) and a rule cannot read its height, so an island that ended
+   above it (the old 82px) let a taller panel cover the island's foot and a list row peek out
+   between them. The list ends 8px above a one-row panel; a taller one covers the list's last
+   rows, inside the island. Phoenix's own line at the column's left edge is gone too. */
+#sidebar-nav { padding: 0 12px 86px 12px; background-tint: #00000000; border-width: 0; }
 #sidebar-nav::before {
     content: "";
     position: absolute;
-    inset: 0 12px 82px 12px;
+    inset: 0 12px 12px 12px;
     background: var(--panel);
     border: var(--border-thickness) solid var(--border-subtle);
     border-radius: 16px;
 }
 #sidebar-nav #channels, #channel-list-box, #dm-list-box, #dm-list, #guild-header-row, #dm-header { background-tint: #00000000; }
 
-/* User panel (--small-user-panel: on): under the channel list only, from the channel list's
-   left edge (66px of server list and a 12px gap to the right of the window's edge gap). */
-#user-panels-host { margin: 0; padding: 0 12px 12px 90px; background-tint: #00000000; border-width: 0; }
+/* User panel (--small-user-panel: on): a card in the channel list island's foot, 8px from its
+   sides and bottom. Phoenix places the panel's host (#user-panels-host) itself: absolute, 8px
+   (logical) from the window's left and the bottom, as wide as the server list and the channel
+   list less 19px (theme pixels), following the channel list's width when that is dragged. Left
+   11px and 101px of padding put the card's left edge at 112px (12 + 80 + 12 + 8), and the same
+   width ends it 8px inside the island's right edge; bottom 20px is the window gap and the 8px. */
+#user-panels-host {
+    left: 11px;
+    bottom: 20px;
+    margin: 0;
+    padding: 0 0 0 101px;
+    background-tint: #00000000;
+    border-width: 0;
+}
 #user-panels {
-    margin-left: 0;
+    margin: 0;
     background: var(--panel);
     border: var(--border-thickness) solid var(--border-subtle);
-    border-radius: 16px;
+    border-radius: 12px;
 }
 
 /* Chat title bar: a panel 50px high (--custom-channel-header-height: the 40px server icon, 8px
@@ -485,7 +538,7 @@ css = '''
 #channel-header, #friends-header {
     height: 50px;
     min-height: 50px;
-    margin: 0 158px 12px 0;
+    margin: 0 252px 12px 0;
     background: var(--panel);
     border: var(--border-thickness) solid var(--border-subtle);
     border-right-width: 0;
@@ -507,7 +560,6 @@ css = '''
 #chat-messages-document, #chat-messages-section, #chat-messages, #member-list, #friends-main { background-tint: #00000000; }
 
 /* Panel borders on hover (--border-hover). */
-#rail-nav:hover,
 #user-panels:hover,
 #chat-pane:hover,
 #member-list-aside:hover,
@@ -515,8 +567,23 @@ css = '''
 #friends-tab-panel:hover,
 #friends-active-now:hover { border-color: var(--border-hover); }
 
-/* Chat bar (--custom-chatbar: off): Discord's, rounded 12px. */
+/* Chat bar (--custom-chatbar: off): Discord's, rounded 12px. Its box sits 4px from the chat
+   island's sides and bottom (Phoenix's own 8px (logical), 10px here, left a wide band around
+   it), so it reaches nearly to the island's edges. */
 #composer-backing { border-radius: 12px; }
+#composer-area { padding-left: 4px; padding-right: 4px; padding-bottom: 4px; }
+#composer-area > div:not([id]) { border-radius: 12px; }
+
+/* Tooltips (the server names, "Direct Messages"): Phoenix draws them in its tips layer beside
+   the button, over the channel list's top, as Discord (and Midnight) do; their colour was the DM
+   search box's under them, so the two ran together. The tooltip is darker than the search box
+   (--bg-4, the islands' colour) with a clearly visible border (--text-5's grey), its arrow in the
+   same colour. */
+#layers-tips ScaleFade > div > div > div > div:nth-child(1) {
+    background: var(--background-base-lowest);
+    border: var(--border-thickness) solid var(--text-muted);
+}
+#layers-tips ScaleFade > div > div > div > div:nth-child(2) svg { color: var(--background-base-lowest); }
 
 /* PhoeCord's own buttons over the title bar (the plugins' title bar buttons, e.g. rmcord and
    QuestMaster, and the toolbox) do not fit a 12px top bar and would be cut in half: they are

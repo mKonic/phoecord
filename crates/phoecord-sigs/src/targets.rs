@@ -461,6 +461,12 @@ pub struct Tweaks {
     /// The `Svg` element builders, as RVAs: what draws PhoeCord's icon buttons with the client's
     /// bundled icons (`locate::svg`). Not a patch; here so a miss is no failed build check.
     pub svg: Found<crate::locate::svg::SvgBuilders>,
+    /// GPUI's `Img` builders (`locate::image`), as RVAs: `img(&str)` makes a picture from a URL
+    /// the client's HTTP client loads, which the theme's background picture is drawn with where
+    /// the client's own image element is not located (arm64). Not a patch; here so a miss is no
+    /// failed build check.
+    #[serde(default = "img_not_run")]
+    pub img: Found<crate::locate::image::ImgBuilders>,
     /// HideNitroClutter: the Nitro Home row's slot above the DM list
     /// (`locate::home_nav`), its address and its `visible` function as RVAs (0 for none).
     #[serde(default = "nav_not_run")]
@@ -477,6 +483,10 @@ pub struct Tweaks {
 }
 
 fn nav_not_run() -> Found<NavSlot> {
+    Err("not run on this cached result".into())
+}
+
+fn img_not_run() -> Found<crate::locate::image::ImgBuilders> {
     Err("not run on this cached result".into())
 }
 
@@ -503,6 +513,7 @@ pub const TWEAK_NAMES: &[&str] = &[
     "animate_stickers",
     "settings_fade",
     "svg",
+    "img",
     "nav_nitro",
     "nav_shop",
     "nav_quests",
@@ -534,6 +545,7 @@ impl Tweaks {
             animate_stickers: Err(why.to_owned()),
             settings_fade: Err(why.to_owned()),
             svg: Err(why.to_owned()),
+            img: Err(why.to_owned()),
             nav_nitro: Err(why.to_owned()),
             nav_shop: Err(why.to_owned()),
             nav_quests: Err(why.to_owned()),
@@ -583,6 +595,16 @@ impl Tweaks {
                 into_any: rva(s.into_any),
                 ..s
             }),
+            img: crate::locate::gpui::gpui(ix)
+                .and_then(|gpui| crate::locate::gpui_layout::gpui_layouts(ix, &gpui))
+                .and_then(|layouts| {
+                    crate::locate::image::img_builders(ix, layouts.div.interactivity_size)
+                })
+                .map(|i| crate::locate::image::ImgBuilders {
+                    new: rva(i.new),
+                    into_any: rva(i.into_any),
+                    ..i
+                }),
             nav_nitro: nav(ix, Row::Nitro, rva),
             nav_shop: nav(ix, Row::Shop, rva),
             nav_quests: nav(ix, Row::Quests, rva),
@@ -722,6 +744,13 @@ impl Tweaks {
                 self.svg
                     .as_ref()
                     .map(|s| format!("{s:x?}"))
+                    .map_err(Clone::clone),
+            ),
+            (
+                "img",
+                self.img
+                    .as_ref()
+                    .map(|i| format!("{i:x?}"))
                     .map_err(Clone::clone),
             ),
             ("nav_nitro", nav_line(&self.nav_nitro)),
@@ -1409,6 +1438,14 @@ fn view_renders(ix: &Index<'_>, rva: impl Fn(usize) -> usize) -> Vec<(String, Fo
             let found =
                 crate::locate::views::view_render(ix, type_name.as_bytes(), gpui.div_into_any)
                     .map(&rva);
+            // The root view's render closure is not reached by its type name on arm64: it is found
+            // by what it draws.
+            let found = match found {
+                Err(_) if name == "app_render" && ix.isa == crate::index::Isa::Aarch64 => {
+                    crate::locate::app::app_render(ix).map(&rva)
+                }
+                found => found,
+            };
             (name.to_owned(), found)
         })
         .collect()

@@ -46,7 +46,8 @@ pub fn message_menu(ix: &Index<'_>) -> Found<MessageMenuSites> {
 /// entries through one shared push tail, so this misses there and the loader tells the anchor by
 /// its element id instead.
 pub fn after_anchor(ix: &Index<'_>, menu: &locate::menu::MessageMenu) -> Found<usize> {
-    let (Some(id_ptr), Some(id_len)) = (ix.isa.arg(2), ix.isa.arg(3)) else {
+    // `with_id(out, item, ptr, len)`: past the return slot, which arm64 passes in `x8`.
+    let (Some(id_ptr), Some(id_len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
         return Err("ISA has no third and fourth argument registers".to_owned());
     };
     let ids = ix.text(COPY_LINK);
@@ -59,7 +60,8 @@ pub fn after_anchor(ix: &Index<'_>, menu: &locate::menu::MessageMenu) -> Found<u
     funcs.dedup();
     let mut anchors = Vec::new();
     for start in funcs {
-        let steps = ix.func(start)?.flat_steps();
+        let (steps, returns): (Vec<Step>, Vec<usize>) =
+            ix.func(start)?.flat_returns().into_iter().unzip();
         let regs = locate::regs_of(ix, &steps);
         for (at, step) in steps.iter().enumerate() {
             if !matches!(step.op, Op::Call(callee) if callee == menu.with_id) {
@@ -70,12 +72,13 @@ pub fn after_anchor(ix: &Index<'_>, menu: &locate::menu::MessageMenu) -> Found<u
             if !names_copy_link {
                 continue;
             }
-            if let Some(push) = steps[at + 1..]
-                .iter()
+            // On arm64 the push may be the tail of an outlined stub: it returns after the call
+            // of the stub ([`crate::index::Func::flat_returns`]).
+            if let Some(push) = (at + 1..steps.len())
                 .take(PUSH_REACH)
-                .find(|next| matches!(next.op, Op::Call(callee) if callee == menu.vec_push))
+                .find(|&next| matches!(steps[next].op, Op::Call(callee) if callee == menu.vec_push))
             {
-                anchors.push(push.at + usize::from(push.len));
+                anchors.push(returns[push]);
             }
         }
     }
@@ -85,7 +88,9 @@ pub fn after_anchor(ix: &Index<'_>, menu: &locate::menu::MessageMenu) -> Found<u
 }
 
 pub fn build_call(ix: &Index<'_>, build: usize) -> Found<usize> {
-    let (Some(out), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+    // The builder's return slot, and the first argument past a slot (a conversion's `&Vec`):
+    // `x8` and `x0` on arm64, the first two argument registers on x86-64.
+    let (Some(out), Some(second)) = (ix.isa.slot(), ix.isa.slot_arg(0)) else {
         return Err("ISA has no argument registers".to_owned());
     };
     let mut sites = ix.call_sites(build);
@@ -135,7 +140,11 @@ pub fn build_call(ix: &Index<'_>, build: usize) -> Found<usize> {
     }
     // Linux 2.0.101652 hands the kept menu straight on, as the second argument of the call that
     // wraps it (`rsi`): there the one caller that does not read the Vec's words at once is it.
-    if kept.is_empty() && not_read.len() == 1 {
+    // Linux x86-64 only, so Windows and macOS keep their result.
+    if ix.isa == (crate::index::Isa::X86_64 { win64: false })
+        && kept.is_empty()
+        && not_read.len() == 1
+    {
         kept = not_read;
     }
     crate::one(
@@ -284,7 +293,8 @@ fn rows_step(ix: &Index<'_>, builder: usize, item_size: usize) -> Found<usize> {
             .collect::<Vec<_>>()
     };
     // The Vec is the second argument: `rdx` on Windows, `rsi` on Linux (System V).
-    let vec_arg = if ix.isa == (crate::index::Isa::X86_64 { win64: false }) {
+    let sysv = ix.isa == (crate::index::Isa::X86_64 { win64: false });
+    let vec_arg = if sysv {
         iced_x86::Register::RSI
     } else {
         iced_x86::Register::RDX
@@ -293,7 +303,7 @@ fn rows_step(ix: &Index<'_>, builder: usize, item_size: usize) -> Found<usize> {
     for callee in ix.func(builder)?.calls() {
         *counts.entry(callee).or_default() += 1;
     }
-    let mut found = counts
+    let candidates = counts
         .into_iter()
         .filter(|&(_, n)| n <= CALLED)
         .filter_map(|(callee, _)| {
@@ -308,7 +318,8 @@ fn rows_step(ix: &Index<'_>, builder: usize, item_size: usize) -> Found<usize> {
                 }
                 // Linux: a `jmp [rip + slot]` thunk through the GOT.
                 Some(insn)
-                    if insn.mnemonic() == iced_x86::Mnemonic::Jmp
+                    if sysv
+                        && insn.mnemonic() == iced_x86::Mnemonic::Jmp
                         && insn.is_ip_rel_memory_operand() =>
                 {
                     let slot = usize::try_from(insn.ip_rel_memory_address()).ok()?;
@@ -316,31 +327,52 @@ fn rows_step(ix: &Index<'_>, builder: usize, item_size: usize) -> Found<usize> {
                 }
                 _ => callee,
             };
-            let head = decode(step);
-            // `mov reg, [rdx + 0x10]` (Linux: `rsi`): the length a fresh Vec is made for (the
-            // rows step after it multiplies it in place, `imul reg, [rdx + 0x10], size`).
-            let reads_len = head.iter().take(READS_LEN).any(|insn| {
-                insn.mnemonic() == iced_x86::Mnemonic::Mov
-                    && insn.op1_kind() == iced_x86::OpKind::Memory
-                    && insn.memory_base() == vec_arg
-                    && insn.memory_displacement64() == 0x10
-            });
-            let names_size = head.iter().any(|insn| {
-                (0..insn.op_count()).any(|i| {
-                    matches!(
-                        insn.op_kind(i),
-                        iced_x86::OpKind::Immediate32
-                            | iced_x86::OpKind::Immediate32to64
-                            | iced_x86::OpKind::Immediate8to32
-                            | iced_x86::OpKind::Immediate8to64
-                    ) && usize::try_from(insn.immediate(i)).is_ok_and(|v| v == item_size)
-                })
-            });
-            (reads_len && names_size).then_some(step)
+            Some((step, decode(step)))
         })
         .collect::<Vec<_>>();
-    found.sort_unstable();
-    found.dedup();
+    // `mov reg, [rdx + 0x10]` (Linux: `rsi`): the length a fresh Vec is made for (the rows step
+    // after it multiplies it in place, `imul reg, [rdx + 0x10], size`). The Vec's register first,
+    // since on most builds that alone already picks one step out of every callee; a build whose compiler keeps the
+    // reference in another register for this particular internal call (2.0.101652's Linux channel
+    // builder, `rbx`) falls back to any base, trusting `names_size` alone to tell the read apart
+    // from an unrelated one once `rdx` turns up none or more than one.
+    let reads_len = |head: &[iced_x86::Instruction], any_base: bool| {
+        head.iter().take(READS_LEN).any(|insn| {
+            insn.mnemonic() == iced_x86::Mnemonic::Mov
+                && insn.op1_kind() == iced_x86::OpKind::Memory
+                && (any_base || insn.memory_base() == vec_arg)
+                && insn.memory_displacement64() == 0x10
+        })
+    };
+    let names_size = |head: &[iced_x86::Instruction]| {
+        head.iter().any(|insn| {
+            (0..insn.op_count()).any(|i| {
+                matches!(
+                    insn.op_kind(i),
+                    iced_x86::OpKind::Immediate32
+                        | iced_x86::OpKind::Immediate32to64
+                        | iced_x86::OpKind::Immediate8to32
+                        | iced_x86::OpKind::Immediate8to64
+                ) && usize::try_from(insn.immediate(i)).is_ok_and(|v| v == item_size)
+            })
+        })
+    };
+    let pick = |any_base: bool| {
+        let mut found = candidates
+            .iter()
+            .filter(|(_, head)| reads_len(head, any_base) && names_size(head))
+            .map(|&(step, _)| step)
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    let strict = pick(false);
+    let found = if strict.is_empty() || strict.len() > 1 {
+        pick(true)
+    } else {
+        strict
+    };
     crate::one("the menu's rows step", &found).map_err(|e| format!("{e} {found:x?}"))
 }
 
@@ -646,8 +678,15 @@ const SERVER_SUBMENU_ID: &[u8] = b"guild-notifications";
 /// [`SERVER_LABEL_AT`] of the record it builds.
 fn server_record(ix: &Index<'_>, builder: usize) -> Found<()> {
     const REACH: usize = 8;
+    let arm64 = matches!(ix.isa, crate::index::Isa::Aarch64);
     let ids = ix.text(SERVER_ANCHOR_ID);
-    let steps = ix.func(builder)?.steps();
+    // Flattened on arm64, where the arguments are set in outlined stubs before the call.
+    let func = ix.func(builder)?;
+    let steps = if arm64 {
+        func.flat_steps()
+    } else {
+        func.steps()
+    };
     let at = steps
         .iter()
         .position(|step| matches!(step.op, Op::Addr { target, .. } if ids.contains(&target)))
@@ -660,6 +699,18 @@ fn server_record(ix: &Index<'_>, builder: usize) -> Found<()> {
             _ => None,
         })
         .ok_or("no item constructor after mark-guild-read")?;
+    if arm64 {
+        let written = arm64_record_writes(ix, constructor);
+        return if written.contains(&(SERVER_ID_AT as usize))
+            && written.contains(&(SERVER_LABEL_AT as usize))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "the server item constructor {constructor:#x} writes no id at {SERVER_ID_AT:#x} and label at {SERVER_LABEL_AT:#x}"
+            ))
+        };
+    }
     let func = ix.func(constructor)?;
     let code = ix
         .image
@@ -685,6 +736,53 @@ fn server_record(ix: &Index<'_>, builder: usize) -> Found<()> {
             "the server item constructor {constructor:#x} writes no id at {SERVER_ID_AT:#x} and label at {SERVER_LABEL_AT:#x}"
         ))
     }
+}
+
+/// The record offsets the arm64 code at `start` and the functions it calls (two calls deep, the
+/// 2.0.101321 constructor writing the record in an outlined stub of its own) write or point past:
+/// `str` of an x or q register at `[xN, #off]` and `add xM, xN, #off`, `xN` not `sp` or `x29`.
+/// Each function is read from its start to its first `ret` or unconditional `b`.
+fn arm64_record_writes(ix: &Index<'_>, start: usize) -> Vec<usize> {
+    const WORDS: usize = 96;
+    const DEPTH: usize = 2;
+    let mut found = Vec::new();
+    let mut todo = vec![(start, 0)];
+    let mut seen = Vec::new();
+    while let Some((at, depth)) = todo.pop() {
+        if seen.contains(&at) {
+            continue;
+        }
+        seen.push(at);
+        let Some(code) = ix.image.read(at, WORDS * 4) else {
+            continue;
+        };
+        for (i, word) in code.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(*word);
+            let pc = at + i * 4;
+            let rn = (word >> 5) & 0x1f;
+            let imm12 = ((word >> 10) & 0xfff) as usize;
+            let own = rn != 31 && rn != 29;
+            match word {
+                // str xT, [xN, #imm12 * 8]
+                w if w & 0xffc0_0000 == 0xf900_0000 && own => found.push(imm12 * 8),
+                // str qT, [xN, #imm12 * 16]
+                w if w & 0xffc0_0000 == 0x3d80_0000 && own => found.push(imm12 * 16),
+                // add xD, xN, #imm12 (no shift)
+                w if w & 0xffc0_0000 == 0x9100_0000 && own => found.push(imm12),
+                // bl
+                w if w & 0xfc00_0000 == 0x9400_0000 && depth < DEPTH => {
+                    let off = (((w & 0x03ff_ffff) << 6) as i32 >> 4) as isize;
+                    if let Some(target) = pc.checked_add_signed(off) {
+                        todo.push((target, depth + 1));
+                    }
+                }
+                // ret, b
+                w if w == 0xd65f_03c0 || w & 0xfc00_0000 == 0x1400_0000 => break,
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 /// The server menu's id dispatcher: the one function other than the builder that loads
@@ -780,20 +878,20 @@ pub fn target_menu_sites(ix: &Index<'_>, item_size: usize) -> Found<TargetMenuFo
         user: sites(ix, user, item_size, |func, _| user_anchor(ix, func)),
         channel: sites(ix, channel, item_size, |func, push| {
             let helper = channel_helper.clone()?;
-            let steps = func.steps();
+            let steps = func.flat_returns();
             let last = steps
                 .iter()
-                .rposition(|step| step.op == Op::Call(helper))
+                .rposition(|(step, _)| step.op == Op::Call(helper))
                 .ok_or("the channel builder does not call its Copy Link helper")?;
             push_after(&steps, last, push)
         }),
         server: sites_of(ix, server, &server_sizes, |func, push| {
             let keys = ix.text(MARK_AS_READ);
-            let steps = func.steps();
+            let steps = func.flat_returns();
             let at = steps
                 .iter()
                 .position(
-                    |step| matches!(step.op, Op::Addr { target, .. } if keys.contains(&target)),
+                    |(step, _)| matches!(step.op, Op::Addr { target, .. } if keys.contains(&target)),
                 )
                 .ok_or("the server builder loads no MARK_AS_READ")?;
             push_after(&steps, at, push)
@@ -847,11 +945,22 @@ fn push_helper(ix: &Index<'_>, builder: &Func<'_>) -> Found<(usize, usize)> {
         .ok_or_else(|| "no callee of the builder copies a record".to_owned())
 }
 
-/// The constant length of the one `rep movsb` in the small function at `start`.
+/// The constant length of the one `rep movsb` in the small function at `start`; on arm64 the
+/// one `memcpy` of a constant length its flattened steps reach (2.0.101321 copies the record
+/// through an outlined `mov x2, #0x210; b memcpy`).
 fn record_copy(ix: &Index<'_>, start: usize) -> Option<usize> {
     const SMALL: usize = 0x100;
     const RCX: u8 = 1;
     let func = ix.func(start).ok().filter(|func| func.size() <= SMALL)?;
+    if matches!(ix.isa, crate::index::Isa::Aarch64) {
+        let steps = func.flat_steps();
+        let regs = locate::regs_of(ix, &steps);
+        let copies = locate::copies(ix, &steps, &regs);
+        return match copies[..] {
+            [ref one] => Some(one.len),
+            _ => None,
+        };
+    }
     let steps = func.steps();
     let at = steps.iter().position(|step| locate::rep_movsb(ix, step))?;
     steps[..at].iter().rev().find_map(|step| match step.op {
@@ -860,19 +969,26 @@ fn record_copy(ix: &Index<'_>, start: usize) -> Option<usize> {
     })
 }
 
-/// The return address of the first call of `push` within [`ANCHOR_REACH`] steps after `at`.
-fn push_after(steps: &[Step], at: usize, push: usize) -> Found<usize> {
+/// The return address of the first call of `push` within [`ANCHOR_REACH`] steps after `at`, of
+/// flattened steps with their return addresses ([`crate::index::Func::flat_returns`]: an arm64
+/// key getter or outlined stub is inlined, and a push that is a stub's tail returns after the
+/// builder's call of the stub).
+fn push_after(steps: &[(Step, usize)], at: usize, push: usize) -> Found<usize> {
     steps[at + 1..]
         .iter()
         .take(ANCHOR_REACH)
-        .find(|step| step.op == Op::Call(push))
-        .map(|step| step.at + usize::from(step.len))
+        .find(|(step, _)| step.op == Op::Call(push))
+        .map(|&(_, after)| after)
         .ok_or_else(|| format!("no push within {ANCHOR_REACH} steps"))
 }
 
-/// Whether `step` is an x86 call through memory or a register (2.0.x calls the callback through a
-/// pointer in `.data`, which the index may already resolve to its target).
+/// Whether `step` is a call through memory or a register (2.0.x calls the callback through a
+/// pointer in `.data`, which the index may already resolve to its target): an x86 `call` that is
+/// not `rel32`, an arm64 `blr`.
 fn indirect_call(ix: &Index<'_>, step: &Step) -> bool {
+    if let Native::Arm64(insn) = step.native {
+        return matches!(insn, crate::arm64::Insn::Blr { .. });
+    }
     matches!(step.native, Native::X86(iced_x86::Mnemonic::Call))
         && ix
             .image
@@ -889,20 +1005,20 @@ fn indirect_call(ix: &Index<'_>, step: &Step) -> bool {
 fn user_anchor(ix: &Index<'_>, builder: &Func<'_>) -> Found<usize> {
     const BLOCK: usize = 160;
     let names = ix.text(USER_MENU_NAME);
-    let steps = builder.steps();
+    let steps = builder.flat_returns();
     let at = steps
         .iter()
-        .position(|step| matches!(step.op, Op::Addr { target, .. } if names.contains(&target)))
+        .position(|(step, _)| matches!(step.op, Op::Addr { target, .. } if names.contains(&target)))
         .ok_or("the user builder loads no DMUserContextMenu")?;
     let mut after_callback = false;
     let mut extends = Vec::new();
-    for step in steps[at + 1..].iter().take(BLOCK) {
+    for (step, after) in steps[at + 1..].iter().take(BLOCK) {
         if indirect_call(ix, step) {
             after_callback = true;
         } else if let Op::Call(_) = step.op
             && after_callback
         {
-            extends.push(step.at + usize::from(step.len));
+            extends.push(*after);
             after_callback = false;
         }
     }
@@ -920,8 +1036,9 @@ fn key_helper(ix: &Index<'_>, builder: usize, key: &[u8]) -> Found<usize> {
         .calls()
         .into_iter()
         .filter(|&callee| {
+            // Flattened: arm64 loads the key in a getter of its own, inlined here.
             ix.func(callee).is_ok_and(|func| {
-                func.steps().iter().any(
+                func.flat_steps().iter().any(
                     |step| matches!(step.op, Op::Addr { target, .. } if keys.contains(&target)),
                 )
             })
