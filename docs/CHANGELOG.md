@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: texts the plugins' menu entries copy (CopyUserURLs, CopyFileContents and the others) now reach the clipboard, through `wl-copy` on Wayland, else `xclip` or `xsel`. Before, `copy_text` wrote nothing outside Windows and macOS, so every copy fell back to a notification (`the clipboard was not written; shown as a notification`).
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
