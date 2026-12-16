@@ -15,11 +15,11 @@
 //!   render, while the list's state is borrowed (the client would panic). The render also asks for
 //!   itself to be drawn again every few seconds, so a button that appears later is drawn.
 //!
-//! **Not run on Phoenix** (2.5.1): the column's look (Sunbird centres each button and gives the
-//! column a gap) and the heights.
+//! Checked on Linux x86-64 Stable 2.0.101652: both buttons fit under Home, with the other
+//! entries moved down. The Read All action itself was not invoked.
 
-// The detours and what only they use are Windows x64 code; elsewhere they are never called.
-#![cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+// The detours run on x86-64 Windows and Linux; elsewhere they are never called.
+#![cfg_attr(not(all(native_hooks, target_arch = "x86_64")), allow(dead_code))]
 
 use crate::hooks::abi::Memory;
 use crate::hooks::element::{Block, Builders, Child, Composed};
@@ -89,9 +89,6 @@ const TIP_GROUP: &str = "phoecord-rail-tip";
 /// The tooltip's width: within the server list's.
 const TIP_WIDTH: f32 = 72.0;
 
-/// The room a tooltip has beside the rail's own width, and the characters of a line in it.
-const TIP_LINE_CHARS: usize = 10;
-
 /// What a button too small for words shows of `label`: the first word of each line (`3 online`
 /// is `3`), at most [`COMPACT_CHARS`] letters each, at most two lines.
 pub fn compact(label: &str) -> Vec<String> {
@@ -106,21 +103,21 @@ pub fn compact(label: &str) -> Vec<String> {
 /// The letters of a [`compact`] line a round button has room for.
 const COMPACT_CHARS: usize = 3;
 
-/// A tooltip's text: the label on one line.
+/// The rail clips the tooltip to its width. Keep the counts on separate lines: the client's
+/// text element does not wrap a comma-separated label.
 fn tip_text(label: &str) -> String {
     label
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
-        .join(", ")
+        .join("\n")
 }
 
-/// How far above its button a tooltip of `text` sits: one line, 26 px; a line more, 14 px more
-/// (the tip is as wide as the rail, so a longer name wraps).
+/// The rail clips long text instead of wrapping it. Allow a 19 px line box per explicit
+/// line plus the tooltip's padding and a gap above the button.
 fn tip_top(text: &str) -> f32 {
-    let lines = text.chars().count().div_ceil(TIP_LINE_CHARS).max(1);
-    -(12.0 + 14.0 * lines as f32)
+    -(10.0 + 19.0 * text.lines().count().max(1) as f32)
 }
 
 /// The `index`th button as a kit node, and the name its tooltip shows. Every button is a round
@@ -486,7 +483,7 @@ unsafe extern "C-unwind" fn render_detour(
 /// `entry` and `render` are the entry functions of the server list's entries and render in this
 /// process ([`phoecord_sigs::targets::Rail`]), `state.remeasure` its `ListState::remeasure`, and
 /// `builders` the client's own functions.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(native_hooks, target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn prepare(
     set: &mut crate::hook::HookSet,
@@ -585,8 +582,8 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("online"), "{shown}");
-        assert_eq!(tip.as_deref(), Some("12 online, 340 servers"));
-        assert!(tip_top("RPC") > tip_top("a longer tooltip text over two lines"));
+        assert_eq!(tip.as_deref(), Some("12 online\n340 servers"));
+        assert!(tip_top("RPC") > tip_top("12 online\n340 servers"));
     }
 
     #[derive(Default)]

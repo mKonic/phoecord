@@ -328,7 +328,13 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize) -> bool 
         return false;
     };
     let before = set.len();
-    let views = crate::worker::prepare_linux_views(log, &mut set, scan, base);
+    let mut views = crate::worker::prepare_linux_views(log, &mut set, scan, base);
+    if !crate::hooks::skip::skipped("server_list")
+        && crate::worker::rail_wanted()
+        && crate::worker::rail_surface(&mut set, scan, base, log)
+    {
+        views.push("server_list");
+    }
     let theme = if crate::hooks::skip::skipped("theme") {
         None
     } else {

@@ -186,6 +186,145 @@ pub fn overlay_surface(
     );
 }
 
+/// The built-in plugins that put a button under Home in the server list (`MenuKind::ServerList`,
+/// 2.4.24): the rail is wrapped only while one is on at start.
+#[cfg(target_arch = "x86_64")]
+const RAIL_PLUGINS: &[&str] = &[
+    "custom_rpc",
+    "read_all_notifications_button",
+    "server_list_indicators",
+];
+
+/// Whether a plugin that wants buttons in the server list is on at start.
+#[cfg(target_arch = "x86_64")]
+pub fn rail_wanted() -> bool {
+    use phoecord_transport::config::{Config, Paths};
+    let config = Config::load(&Paths::resolve().config).unwrap_or_default();
+    RAIL_PLUGINS.iter().any(|id| config.is_enabled(id))
+}
+
+/// The plugin buttons under Home in the server list (2.4.24): the two detours of
+/// [`crate::hooks::server_list`], prepared in `set` (installed with the view wraps). Needs the
+/// rail's functions, the element functions (with their layout, to style) and the click functions.
+/// Returns whether it is prepared.
+#[cfg(target_arch = "x86_64")]
+pub fn rail_surface(
+    set: &mut crate::hook::HookSet,
+    scan: &crate::hooks::found::Scan<'_>,
+    base: usize,
+    log: &Logger,
+) -> bool {
+    use crate::hooks::server_list;
+    let rail = match scan.structural.map(|s| &s.targets.rail) {
+        Some(Ok(rail)) => *rail,
+        Some(Err(e)) => {
+            log.log(&format!("server list: off ({e})"));
+            return false;
+        }
+        None => {
+            log.log("server list: off (no structural locators)");
+            return false;
+        }
+    };
+    let found = match scan.element_builders() {
+        Ok(found) => found,
+        Err(e) => {
+            log.log(&format!("server list: off ({e})"));
+            return false;
+        }
+    };
+    let (text, styling, clicks) = match (
+        scan.element_text(),
+        scan.element_styling()
+            .and_then(|styling| Ok((styling, scan.element_layout()?))),
+        scan.element_clicks(),
+    ) {
+        (Ok(text), Ok((styling, _)), Ok(clicks)) => (text, styling, clicks),
+        (a, b, c) => {
+            let why = a
+                .err()
+                .or(b.err())
+                .or(c.err())
+                .map_or_else(String::new, |e| e.to_string());
+            log.log(&format!("server list: off ({why})"));
+            return false;
+        }
+    };
+    // SAFETY: each address is the unique match of that function's locator in this image, and the
+    // style's layout was located in it.
+    let builders = unsafe {
+        crate::hooks::element::Builders::at(
+            base + found.rva as usize,
+            base + found.target.push_child_rva as usize,
+            base + found.target.into_any_rva as usize,
+        )
+        .with_text(base + text.rva as usize)
+        .with_styling(crate::hooks::element::Styling::at(
+            base + styling.rva as usize,
+            base + styling.target.interactivity_rva as usize,
+            base + styling.target.default_style_rva as usize,
+            base + styling.target.alloc_rva as usize,
+        ))
+        .with_layout()
+        .with_clicks(crate::hooks::click::Clicks::at(
+            base + clicks.target.interactivity_rva as usize,
+            base + clicks.target.alloc_rva as usize,
+        ))
+    };
+    let builders = match located_icons(base) {
+        Ok(icons) => builders.with_icons(icons),
+        Err(_) => builders, // Read All still has its double checkmark in text.
+    };
+    // SAFETY: as above.
+    let frames = scan.frame_requests().ok().map(|found| unsafe {
+        crate::hooks::frames::Frames::at(
+            base + found.rva as usize,
+            base + found.target.notify_rva as usize,
+            found.target.callbacks,
+        )
+    });
+    // ServerListIndicators' button shows its counts instead of its label.
+    let counts = phoecord_plugins::server_list_indicators::shared_text();
+    let texts: server_list::Texts = Box::new(move |plugin, entry| {
+        (plugin == "server_list_indicators"
+            && entry == phoecord_plugins::server_list_indicators::BUTTON)
+            .then(|| counts.lock().map(|t| t.clone()).unwrap_or_default())
+    });
+    let buttons = server_list::RailButtons::with_texts(Some(std::sync::Arc::new(LazyMenu)), texts);
+    let state = server_list::ListState {
+        field: rail.field,
+        borrow: rail.borrow,
+        remeasure: base + rail.remeasure,
+    };
+    let before = set.len();
+    // SAFETY: each address is the structural locator's match for that function in this image.
+    let prepared = unsafe {
+        server_list::prepare(
+            set,
+            base + rail.item,
+            base + rail.render,
+            crate::hooks::ProcessMemory,
+            builders,
+            buttons.clone(),
+            state,
+            frames,
+        )
+    };
+    // Never leave an entry detour without its render partner (or its trampoline) in a
+    // set that the other UI hooks are about to install.
+    if let Err(e) = prepared {
+        let _ = set.roll_back(before);
+        log.log(&format!("server list: off ({e})"));
+        return false;
+    }
+    if !buttons.route() || !buttons.start() {
+        let _ = set.roll_back(before);
+        log.log("server list: off (could not route or refresh the buttons)");
+        return false;
+    }
+    true
+}
+
 /// The view wraps checked on Linux (3.4.4), on the root view's render: the overlay (toasts,
 /// PhoeCord's notices) for now, prepared in `set` (active once it is installed). Returns the
 /// views prepared. Each view stands alone: one whose render is not located, or whose prologue the
