@@ -14,6 +14,7 @@ pub const KNOWN: &[&str] = &[
     "view_icons",
     "show_connections",
     "expression_manager",
+    "better_role_context",
     "image_filename",
     "copy_emoji_markdown",
     "one_ping_per_dm",
@@ -1398,6 +1399,14 @@ pub fn specs(id: &str) -> Vec<SettingSpec> {
                 "setting-replacement-engine",
             ),
         ],
+        "better_role_context" => vec![SettingSpec::choice(
+            "roleIconFileFormat",
+            crate::better_role_context::ICON_FORMATS
+                .map(|v| Val::Str(v.into()))
+                .to_vec(),
+            Val::Str("png".into()),
+            "setting-role-icon-file-format",
+        )],
         "show_connections" => vec![
             SettingSpec::new(
                 "iconSize",

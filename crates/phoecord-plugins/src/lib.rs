@@ -15,6 +15,7 @@ pub mod anti_rickroll;
 pub mod better_activities;
 pub mod better_gif_alt_text;
 pub mod better_gif_picker;
+pub mod better_role_context;
 pub mod better_role_dot;
 pub mod better_search;
 pub mod better_sessions;
@@ -130,6 +131,7 @@ pub mod role_color_everywhere;
 pub mod role_colors;
 pub mod send_and_forget;
 pub mod send_timestamps;
+pub mod server_info;
 pub mod server_list_indicators;
 pub mod settings;
 pub mod shiki_codeblocks;
@@ -342,6 +344,16 @@ pub const I18N: &[(&str, &str, &str)] = &[
     ("rmcord", "en", include_str!("../i18n/en/rmcord.ftl")),
     ("rmcord", "ru", include_str!("../i18n/ru/rmcord.ftl")),
     ("rmcord", "pl", include_str!("../i18n/pl/rmcord.ftl")),
+    (
+        "server_info",
+        "en",
+        include_str!("../i18n/en/server_info.ftl"),
+    ),
+    (
+        "server_info",
+        "ru",
+        include_str!("../i18n/ru/server_info.ftl"),
+    ),
     (
         "silent_delete",
         "en",
@@ -701,6 +713,16 @@ pub const I18N: &[(&str, &str, &str)] = &[
         "reverse_image_search",
         "pl",
         include_str!("../i18n/pl/reverse_image_search.ftl"),
+    ),
+    (
+        "better_role_context",
+        "en",
+        include_str!("../i18n/en/better_role_context.ftl"),
+    ),
+    (
+        "better_role_context",
+        "ru",
+        include_str!("../i18n/ru/better_role_context.ftl"),
     ),
     ("view_raw", "en", include_str!("../i18n/en/view_raw.ftl")),
     ("view_raw", "ru", include_str!("../i18n/ru/view_raw.ftl")),
@@ -1945,6 +1967,8 @@ fn build(observer: bool) -> Vec<Box<dyn Plugin>> {
     let custom_commands_commands = custom_commands.commands();
     let spotify_share_commands = spotify_share_commands::SpotifyShareCommands::new();
     let spotify_share_commands_commands = spotify_share_commands.commands();
+    let server_info = server_info::ServerInfo::new();
+    let server_info_command = server_info.command();
     let view_raw = view_raw::ViewRaw::new();
     let view_raw_command = view_raw.command();
     let unsuppress_embeds = unsuppress_embeds::UnsuppressEmbeds::new();
@@ -2014,6 +2038,7 @@ fn build(observer: bool) -> Vec<Box<dyn Plugin>> {
         Box::new(reverse_image_search::ReverseImageSearch::new()),
         Box::new(image_zoom::ImageZoom::new()),
         Box::new(picture_in_picture::PictureInPicture::new()),
+        Box::new(better_role_context::BetterRoleContext::new()),
         Box::new(image_filename::ImageFilename::new()),
         Box::new(hide_media::HideMedia::new()),
         Box::new(reveal_all_spoilers::RevealAllSpoilers::new()),
@@ -2139,6 +2164,7 @@ fn build(observer: bool) -> Vec<Box<dyn Plugin>> {
         // Their `/phoecord` commands answer with what the plugin computed in the chain
         // (`kept_answer`), so they must run there too.
         Box::new(petpet),
+        Box::new(server_info),
         Box::new(view_raw),
         Box::new(spotify_share_commands),
         Box::new(custom_commands),
@@ -2191,6 +2217,7 @@ fn build(observer: bool) -> Vec<Box<dyn Plugin>> {
     }
     commands = commands.with(unsuppress_embeds_command);
     commands = commands.with(view_raw_command);
+    commands = commands.with(server_info_command);
     for c in spotify_share_commands_commands {
         commands = commands.with(c);
     }
