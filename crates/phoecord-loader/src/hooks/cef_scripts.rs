@@ -17,15 +17,21 @@
 //!    so the handler is patched as it is handed out, not once).
 //! 3. When a browser is created, before CEF's first navigation commits, each script is added to it
 //!    with the DevTools method `Page.addScriptToEvaluateOnNewDocument` (sent with the browser
-//!    host's `send_dev_tools_message`): the same "on every new document, before the page's own
-//!    scripts" as WebView2's `AddScriptToExecuteOnDocumentCreated`. The client's own handler runs
-//!    first.
+//!    host's `send_dev_tools_message`, after `Page.enable`, without which Chromium keeps the
+//!    script but never runs it): the same "on every new document, before the page's own scripts"
+//!    as WebView2's `AddScriptToExecuteOnDocumentCreated`. The client's own handler runs first.
 //! 4. The browser's page is Discord's (`https://discord.com/`) and an embed is an iframe of
-//!    another site, which Chromium runs in a process of its own: a DevTools target of its own,
-//!    which a script added to the page never reaches. So the browser also gets
-//!    `Target.setAutoAttach` (paused until told, flat sessions) and a DevTools message observer;
-//!    on each `Target.attachedToTarget` the scripts are added in that session, it auto-attaches
-//!    in turn (an iframe in the iframe), and `Runtime.runIfWaitingForDebugger` lets it go on.
+//!    another site (`https://www.youtube.com/embed/<id>?autoplay=1`), which Chromium runs in a
+//!    process of its own: a DevTools target of its own, which a script added to the page never
+//!    reaches. So the browser also gets `Target.setAutoAttach` (flat sessions) and a DevTools
+//!    message observer; on each `Target.attachedToTarget` the iframe gets the same messages in
+//!    its session, before its document commits.
+//!
+//! Phoenix drives its embeds over the same DevTools session (`Target.setDiscoverTargets`,
+//! `Target.attachToTarget`, `Runtime.addBinding`, from the client's strings), so PhoeCord changes
+//! no more of it than that: new targets are not paused (an iframe held at its start made Phoenix
+//! give up on the embed and open the video's page outside instead, live 2.0.101652), and the
+//! observer only reads.
 //!
 //! The scripts are the ones [`super::frame_scripts::wanted`] makes, each running only in its own
 //! origin and path. Nothing is hooked when no plugin that is on declares a frame script.
@@ -92,39 +98,37 @@ pub fn dev_tools_message(
     m.to_string()
 }
 
-/// What a target gets, in order: each script, for every new document and the one already there;
-/// auto-attaching to the targets it starts (paused, flat sessions); and, for an attached target
-/// (`session`), the go-ahead it waits for.
+/// What a target gets: each script, for every new document and the one already there, then
+/// auto-attaching to the targets it starts (an embed's iframe in a process of its own), in
+/// `session` (an attached target's) or the browser's own. New targets are not paused: Phoenix
+/// drives its embeds over the same DevTools session, and an iframe held at its start makes it
+/// give up on the embed and open the video's page outside instead (live, 2.0.101652). The
+/// attach comes before the iframe's document commits, so the scripts are in place for it.
 pub fn target_messages(
     scripts: &[String],
     session: Option<&str>,
     mut next_id: impl FnMut() -> u32,
 ) -> Vec<String> {
-    let mut out: Vec<String> = scripts
-        .iter()
-        .map(|source| {
-            dev_tools_message(
-                next_id(),
-                "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({ "source": source, "runImmediately": true }),
-                session,
-            )
-        })
-        .collect();
+    let mut out = vec![dev_tools_message(
+        next_id(),
+        "Page.enable",
+        serde_json::json!({}),
+        session,
+    )];
+    out.extend(scripts.iter().map(|source| {
+        dev_tools_message(
+            next_id(),
+            "Page.addScriptToEvaluateOnNewDocument",
+            serde_json::json!({ "source": source, "runImmediately": true }),
+            session,
+        )
+    }));
     out.push(dev_tools_message(
         next_id(),
         "Target.setAutoAttach",
-        serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
+        serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
         session,
     ));
-    if session.is_some() {
-        out.push(dev_tools_message(
-            next_id(),
-            "Runtime.runIfWaitingForDebugger",
-            serde_json::json!({}),
-            session,
-        ));
-    }
     out
 }
 
@@ -641,14 +645,12 @@ mod imp {
             let Some((sid, kind)) = attached_target(bytes) else {
                 return;
             };
+            // A worker has no documents (and no Page domain); it runs on unpaused.
+            if kind != "iframe" && kind != "page" {
+                return;
+            }
             let Some(state) = STATE.get() else { return };
-            // Workers have no Page domain: only the go-ahead.
-            let scripts: &[String] = if kind == "iframe" || kind == "page" {
-                &state.scripts
-            } else {
-                &[]
-            };
-            let messages = target_messages(scripts, Some(&sid), next_id);
+            let messages = target_messages(&state.scripts, Some(&sid), next_id);
             // SAFETY: `browser` is live for this call; on CEF's UI thread.
             unsafe {
                 if let Some(host) = host_of(browser) {
@@ -734,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn a_target_gets_the_scripts_then_auto_attach_then_the_go_ahead() {
+    fn a_target_gets_the_page_domain_the_scripts_then_auto_attach() {
         let mut id = 0;
         let scripts = ["console.log(\"a\\nb\")".to_string()];
         let parse = |m: &String| serde_json::from_str::<serde_json::Value>(m).unwrap();
@@ -745,27 +747,25 @@ mod tests {
         .iter()
         .map(parse)
         .collect();
-        assert_eq!(top.len(), 2);
-        assert_eq!(top[0]["method"], "Page.addScriptToEvaluateOnNewDocument");
-        assert_eq!(top[0]["params"]["source"], scripts[0]);
-        assert_eq!(top[0]["params"]["runImmediately"], true);
-        assert_eq!(top[1]["method"], "Target.setAutoAttach");
-        assert_eq!(top[1]["params"]["waitForDebuggerOnStart"], true);
-        assert_eq!(top[1]["params"]["flatten"], true);
-        assert!(top[0].get("sessionId").is_none());
+        let methods: Vec<&str> = top.iter().map(|m| m["method"].as_str().unwrap()).collect();
         assert_eq!(
-            (top[0]["id"].as_u64(), top[1]["id"].as_u64()),
-            (Some(1), Some(2))
+            methods,
+            [
+                "Page.enable",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Target.setAutoAttach"
+            ]
         );
-        let child: Vec<_> = target_messages(&scripts, Some("S1"), || 9)
-            .iter()
-            .map(parse)
-            .collect();
-        assert_eq!(child.len(), 3);
-        assert!(child.iter().all(|m| m["sessionId"] == "S1"));
-        assert_eq!(child[2]["method"], "Runtime.runIfWaitingForDebugger");
-        // A worker gets only the auto-attach and the go-ahead.
-        assert_eq!(target_messages(&[], Some("W"), || 1).len(), 2);
+        assert_eq!(top[1]["params"]["source"], scripts[0]);
+        assert_eq!(top[1]["params"]["runImmediately"], true);
+        // Not paused: Phoenix gives up on an embed whose iframe is held.
+        assert_eq!(top[2]["params"]["waitForDebuggerOnStart"], false);
+        assert_eq!(top[2]["params"]["flatten"], true);
+        assert!(top.iter().all(|m| m.get("sessionId").is_none()));
+        let ids: Vec<u64> = top.iter().map(|m| m["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        let child = target_messages(&scripts, Some("S1"), || 9);
+        assert!(child.iter().map(parse).all(|m| m["sessionId"] == "S1"));
     }
 
     #[test]
