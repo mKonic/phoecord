@@ -159,21 +159,23 @@ pub struct MenuTarget {
     pub message_id: u64,
 }
 
-/// Whether `v` looks like a Discord snowflake made between 2020 and 2027, so a wrong context
-/// offset is refused instead of sent to a plugin.
+/// The first and last moments a plausible id was made, in ms since Discord's epoch: Discord's
+/// launch (2015-05-01) and 2040-01-01. A wrong context offset reads a pointer, a length or a tag,
+/// which lands far outside; a channel, message, account or server of any age is inside. (Until
+/// 1.2.0 ids from before 2020 were refused, so a server channel made in 2019 had no PhoeCord
+/// entries in its message menu, and none made after 2026 would have had any.)
+const PLAUSIBLE: std::ops::Range<u64> = 10_368_000_000..788_918_400_000;
+
+/// Whether `v` looks like a Discord snowflake, so a wrong context offset is refused instead of
+/// sent to a plugin.
 pub fn plausible_snowflake(v: u64) -> bool {
-    const FROM: u64 = 157_766_400_000; // 2020-01-01, in ms since Discord's epoch
-    const TO: u64 = 378_691_200_000; // 2027-01-01
-    (FROM..TO).contains(&(v >> 22))
+    PLAUSIBLE.contains(&(v >> 22))
 }
 
-/// Whether `v` looks like the id of a user or a server: a snowflake made after Discord opened
-/// (May 2015) and before 2027. Wider than [`plausible_snowflake`], which would refuse every
-/// account and server made before 2020.
+/// Whether `v` looks like the id of a user or a server: the same test as
+/// [`plausible_snowflake`].
 pub fn plausible_user_id(v: u64) -> bool {
-    const FROM: u64 = 10_368_000_000; // 2015-05-01, in ms since Discord's epoch
-    const TO: u64 = 378_691_200_000; // 2027-01-01
-    (FROM..TO).contains(&(v >> 22))
+    plausible_snowflake(v)
 }
 
 /// The channel and message ids from the build function's context at `ctx`, read through `word`;
@@ -704,11 +706,25 @@ mod tests {
     }
 
     #[test]
-    fn old_accounts_and_servers_are_plausible_ids() {
-        // An account from 2016 and a server from 2017: not "plausible snowflakes" (2020 on).
-        for old in [168_290_535_847_493_632, 336_081_411_050_045_440] {
-            assert!(plausible_user_id(old));
-            assert!(!plausible_snowflake(old));
+    fn ids_of_any_age_are_plausible() {
+        // An account from 2016, a server from 2017, a channel from 2019 (whose message menu had no
+        // PhoeCord entries while 2020 was the floor), and one of 2027.
+        for id in [
+            168_290_535_847_493_632,
+            336_081_411_050_045_440,
+            660_226_003_700_023_326,
+            (((2027 - 2015) * 365 + 4) * 86_400_000_u64) << 22,
+        ] {
+            assert!(plausible_user_id(id), "{id}");
+            assert!(plausible_snowflake(id), "{id}");
+        }
+        // What a wrong offset reads: a heap pointer, a stack pointer, a tagged word.
+        for word in [
+            0x5571_5680_af74_u64,
+            0x7ffc_cd34_79ff,
+            0xff00_0000_0001_0000,
+        ] {
+            assert!(!plausible_snowflake(word), "{word:#x}");
         }
         assert!(plausible_user_id(1_324_239_354_154_975_252));
         assert!(!plausible_user_id(42));

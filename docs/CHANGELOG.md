@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- Context menus (Discord Phoenix): plugin entries in the message menu of a channel made before 2020, and in every menu from 2027 on. The ids read from a menu (channel, message, and the anchor's user and server) were accepted only between 2020-01-01 and 2027-01-01, so a server's old channels got no Translate, RevealAllSpoilers and the like (`the message menu's build context holds no channel/message ids`), and from 2027-01-01 every new message, account and server would have been refused. The range is now Discord's launch to 2040.
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
