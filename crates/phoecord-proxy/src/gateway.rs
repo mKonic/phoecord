@@ -135,6 +135,20 @@ where
 }
 
 /// Time since `at`, and move `at` to now.
+/// What goes to the client for one dispatch: `None` for the frame as it came, else the payloads
+/// to encode. The plugins' local payloads (`Host::emit_dispatch`) follow the frame, and go even
+/// when the chain dropped it: a plugin that swallows a frame it asked for (ServerInfo's member
+/// chunks, for one) may answer with a local message from the same event.
+fn to_client(drop: bool, reencode: bool, payload: Val, extra: Vec<Val>) -> Option<Vec<Val>> {
+    if drop {
+        Some(extra)
+    } else if !reencode && extra.is_empty() {
+        None
+    } else {
+        Some(std::iter::once(payload).chain(extra).collect())
+    }
+}
+
 fn lap(at: &mut Instant) -> Duration {
     let now = Instant::now();
     let d = now - *at;
@@ -225,12 +239,9 @@ where
                         }
                         t.chain = lap(&mut at);
                         sends = d.sends;
-                        let out = if d.drop {
-                            Vec::new()
-                        } else if !d.changed && d.extra.is_empty() && !app.force_decode {
-                            vec![plain]
-                        } else {
-                            std::iter::once(d.payload).chain(d.extra).map(|p| codec.encode(&p)).collect()
+                        let out = match to_client(d.drop, d.changed || app.force_decode, d.payload, d.extra) {
+                            None => vec![plain],
+                            Some(payloads) => payloads.iter().map(|p| codec.encode(p)).collect(),
                         };
                         t.encode = lap(&mut at);
                         out
@@ -323,4 +334,39 @@ where
     let _ = c_tx.close().await;
     let _ = u_tx.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_client;
+    use phoecord_core::Val;
+
+    fn v(text: &str) -> Val {
+        Val::Str(text.to_owned())
+    }
+
+    #[test]
+    fn a_dropped_frame_keeps_its_local_payloads() {
+        assert_eq!(
+            to_client(true, false, v("chunk"), vec![v("local")]),
+            Some(vec![v("local")])
+        );
+        assert_eq!(
+            to_client(true, true, v("chunk"), Vec::new()),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn an_untouched_frame_goes_as_it_came_and_locals_follow_it() {
+        assert_eq!(to_client(false, false, v("frame"), Vec::new()), None);
+        assert_eq!(
+            to_client(false, false, v("frame"), vec![v("local")]),
+            Some(vec![v("frame"), v("local")])
+        );
+        assert_eq!(
+            to_client(false, true, v("frame"), Vec::new()),
+            Some(vec![v("frame")])
+        );
+    }
 }
