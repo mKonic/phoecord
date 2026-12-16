@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- Linux (x86-64): the account area's panel stack hooks, so SpotifyControls' player card and CallTimer's time in the voice panel are drawn on Linux Phoenix too (before: `spotify player: off (no panel stack hook on this platform)`, and the call time only as the overlay). The hooks are the Windows ones, plain `extern "C"` passthroughs that System V passes the same way (the user panel render takes seven integer words on Stable 2.0.101652); they go into the hook set the Linux views are prepared in, as that set is held locked there.
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
