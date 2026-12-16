@@ -43,14 +43,13 @@ pub const CALLBACKS: usize = 4096;
 /// So large that the client's counting never reaches zero.
 const STRONG: usize = 1 << 60;
 
-/// In the `ClickEvent` (its mouse-up first): the click count, a `usize` (1 single, 2 double).
+/// In the count-first `ClickEvent`: the click count, a `usize` (1 single, 2 double).
 pub const EVENT_COUNT: usize = 0x00;
 /// In the `ClickEvent`: the five modifier bytes, `control, alt, shift, platform, function`.
 pub const EVENT_MODIFIERS: usize = 0x11;
 
-/// In the `ClickEvent`'s mouse-up: its window position, two `f32` (x, y) between the count and
-/// the button. Inferred from GPUI's `MouseUpEvent` (count, position, button, modifiers) and the
-/// modifiers' offset; not confirmed live, so [`read_position`] only gives plausible numbers.
+/// Window position (two `f32`s) in a count-first event. On Linux Stable 2.0.101652
+/// the position and count words are swapped. The modifiers follow both words.
 pub const EVENT_POSITION: usize = 0x08;
 
 /// The count and the modifiers of one click.
@@ -69,38 +68,49 @@ pub struct Detail {
 /// `event` must be null, a small number, or point at memory readable for [`EVENT_MODIFIERS`] + 5
 /// bytes: the client's `&ClickEvent` while it calls a listener.
 pub unsafe fn read_event(event: usize) -> Option<Detail> {
-    if event < 0x10000 {
-        return None;
-    }
     // SAFETY: the caller's contract.
-    let (count, mods) = unsafe {
-        let base = event as *const u8;
-        (
-            base.add(EVENT_COUNT).cast::<usize>().read_unaligned(),
-            base.add(EVENT_MODIFIERS).cast::<[u8; 5]>().read_unaligned(),
-        )
-    };
-    decode(count, mods)
+    unsafe { event_fields(event) }.map(|(detail, _)| detail)
 }
 
-/// The mouse-up's window position of the `ClickEvent` at `event`, for diagnostics; `None` for no
-/// event, an event [`read_event`] does not trust, or numbers that cannot be a window position.
+/// Mouse-up position in window pixels, if this is a recognised click.
 ///
 /// # Safety
 /// As [`read_event`].
 pub unsafe fn read_position(event: usize) -> Option<(f32, f32)> {
-    // SAFETY: the caller's contract; the position lies before the modifiers.
-    unsafe { read_event(event) }?;
-    // SAFETY: as above.
-    let (x, y) = unsafe {
-        let base = (event as *const u8).add(EVENT_POSITION);
+    // SAFETY: the caller's contract.
+    unsafe { event_fields(event) }?.1
+}
+
+/// # Safety
+/// As [`read_event`].
+unsafe fn event_fields(event: usize) -> Option<(Detail, Option<(f32, f32)>)> {
+    if event < 0x10000 {
+        return None;
+    }
+    // SAFETY: the caller's contract. Both layouts use the same first 22 bytes.
+    let (first, second, mods) = unsafe {
+        let base = event as *const u8;
         (
-            base.cast::<f32>().read_unaligned(),
-            base.add(4).cast::<f32>().read_unaligned(),
+            base.add(EVENT_COUNT).cast::<usize>().read_unaligned(),
+            base.add(EVENT_POSITION).cast::<usize>().read_unaligned(),
+            base.add(EVENT_MODIFIERS).cast::<[u8; 5]>().read_unaligned(),
         )
     };
-    let plausible = |v: f32| v.is_finite() && (-1.0..=20_000.0).contains(&v);
-    (plausible(x) && plausible(y)).then_some((x, y))
+    let position = |word: usize| {
+        let x = f32::from_bits(word as u32);
+        let y = f32::from_bits((word as u64 >> 32) as u32);
+        let plausible = |v: f32| v.is_finite() && (-1.0..=20_000.0).contains(&v);
+        (plausible(x) && plausible(y)).then_some((x, y))
+    };
+    if let Some(detail) = decode(first, mods) {
+        return Some((detail, position(second)));
+    }
+    // Linux Stable 2.0.101652 puts the position first. Only trust that alternative when
+    // both the position and the count/modifiers are plausible.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Some((decode(second, mods)?, Some(position(first)?)));
+    }
+    None
 }
 
 fn decode(count: usize, mods: [u8; 5]) -> Option<Detail> {
@@ -130,7 +140,7 @@ pub fn last_click() -> Option<Detail> {
     LAST.with(|l| l.get())
 }
 
-/// The window position of the click whose handler is running (its mouse-up), for diagnostics;
+/// The window position of the current mouse-up, for popup placement and diagnostics.
 /// `None` outside a handler or when it could not be read.
 pub fn last_position() -> Option<(f32, f32)> {
     POSITION.with(|p| p.get())
@@ -241,9 +251,9 @@ unsafe extern "C-unwind" fn on_click(data: *const usize, event: usize, window: u
     // Nothing may unwind into the client's click dispatch.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `event` is the `&ClickEvent` the client passes its listeners.
-        LAST.with(|l| l.set(unsafe { read_event(event) }));
-        // SAFETY: as above.
-        POSITION.with(|p| p.set(unsafe { read_position(event) }));
+        let fields = unsafe { event_fields(event) };
+        LAST.with(|l| l.set(fields.map(|(click, _)| click)));
+        POSITION.with(|p| p.set(fields.and_then(|(_, position)| position)));
         CONTEXT.with(|c| c.set(Some((window, app))));
         dispatch(key, app);
         CONTEXT.with(|c| c.set(None));
@@ -525,6 +535,31 @@ mod tests {
         // SAFETY: as above.
         assert!(!unsafe { CLICKS.name(div, "other") });
         assert!(data.0 == before, "the first id stays");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_position_first_linux_click_keeps_its_count_and_modifiers() {
+        let mut event = [0u8; 0x18];
+        event[..4].copy_from_slice(&532.0f32.to_ne_bytes());
+        event[4..8].copy_from_slice(&507.0f32.to_ne_bytes());
+        event[8] = 2;
+        event[EVENT_MODIFIERS + 2] = 1;
+        let at = event.as_ptr() as usize;
+        // SAFETY: `event` is a live 24-byte buffer for each call.
+        unsafe {
+            assert_eq!(read_position(at), Some((532.0, 507.0)));
+            assert_eq!(
+                read_event(at),
+                Some(Detail {
+                    count: 2,
+                    shift: true,
+                    ..Detail::default()
+                })
+            );
+            event[4..8].copy_from_slice(&f32::NAN.to_ne_bytes());
+            assert_eq!(read_event(event.as_ptr() as usize), None);
+        }
     }
 
     #[test]

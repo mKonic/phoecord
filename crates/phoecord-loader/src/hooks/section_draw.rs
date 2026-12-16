@@ -34,6 +34,8 @@ pub struct Presses {
     all: Vec<Press>,
     keys: HashMap<Press, usize>,
     fields: HashMap<FieldId, usize>,
+    /// The side picked when opening a filter. Selecting a tag must not move its list.
+    filter_above: bool,
 }
 
 impl Presses {
@@ -52,6 +54,17 @@ impl Presses {
     pub fn field_key(&mut self, id: &FieldId) -> usize {
         let next = self.fields.len() + 1;
         *self.fields.entry(id.clone()).or_insert(next)
+    }
+
+    /// Keep the click position decision across redraws, not the event or its pointers.
+    #[cfg(native_hooks)]
+    pub(super) fn clicked(&mut self, key: usize) -> Option<Press> {
+        let press = self.get(key)?.clone();
+        if filter_popup(&press).is_some() {
+            self.filter_above = super::click::last_position()
+                .is_some_and(|(_, y)| opens_above(y, super::modal::client_height()));
+        }
+        Some(press)
     }
 
     pub fn get(&self, key: usize) -> Option<&Press> {
@@ -114,6 +127,28 @@ const MODAL_RISE: f32 = 10.0;
 /// How opaque a clickable block and a plugin's card are until the pointer is over them.
 const RESTING: f32 = 0.86;
 const CARD_RESTING: f32 = 0.92;
+/// The Plugins filters open over the cards. Give the scrolling page enough room below the
+/// bars to reach the last option even when a search or a filter returned no cards.
+const FILTER_HEIGHT: f32 = 300.0;
+
+/// Prefer below if the window has room. Without a viewport measurement, use the space
+/// known to be above the click once the full list, bar and settings header fit there.
+#[cfg(any(native_hooks, test))]
+fn opens_above(y: f32, viewport: Option<f32>) -> bool {
+    const HEADER_AND_BAR: f32 = 160.0;
+    const FOOTER_AND_BAR: f32 = 104.0;
+    y >= FILTER_HEIGHT + HEADER_AND_BAR
+        && viewport.is_none_or(|height| height - y < FILTER_HEIGHT + FOOTER_AND_BAR)
+}
+
+fn filter_popup(toggle: &Press) -> Option<&'static str> {
+    match toggle {
+        Press::FilterMenu => Some("phoecord-plugin-filter"),
+        Press::TagMenu => Some("phoecord-plugin-tags"),
+        _ => None,
+    }
+}
+
 /// How far above its place the filter's list starts.
 const LIST_DROP: f32 = 8.0;
 /// The panel's most height when the window cannot be asked, and its least on a small one.
@@ -324,8 +359,20 @@ impl Draw<'_> {
             let children = match split {
                 Some(at) => {
                     let (head, rest) = nodes.split_at(at + 1);
+                    // Extra scroll room belongs at the end, not between the filters and cards.
+                    let popup = matches!(&nodes[at], Node::Columns(cells) if cells.iter().any(|cell| {
+                        matches!(cell, Node::Dropdown { open: true, toggle, .. } if filter_popup(toggle).is_some())
+                    }));
                     let rest = self.nodes(rest);
-                    let rest = self.block(column(12.0), None, &rest);
+                    let rest = self.block(
+                        Style {
+                            min_height: (popup && !self.presses.filter_above)
+                                .then_some(Length::Px(FILTER_HEIGHT)),
+                            ..column(12.0)
+                        },
+                        None,
+                        &rest,
+                    );
                     let head = self.nodes(head);
                     let head = self.block(column(12.0), None, &head);
                     let both: Vec<Child> = rest.into_iter().chain(head).collect();
@@ -807,6 +854,7 @@ impl Draw<'_> {
             );
             let bar_children: Vec<Child> = name.into_iter().chain(arrow).collect();
             let bar = self.block(bar, Some(toggle), &bar_children);
+            let popup = filter_popup(toggle);
             let list = if open {
                 let mut items = Vec::with_capacity(options.len());
                 for option in options {
@@ -816,15 +864,13 @@ impl Draw<'_> {
                     let children: Vec<Child> = name.into_iter().chain(tick).collect();
                     let style = Style {
                         background: picked.then(|| Hsla::rgb(GREY, 0.14)),
+                        shrink: popup.map(|_| 0.0),
                         ..row
                     };
                     items.extend(self.block(style, Some(&option.press), &children));
                 }
                 let p = self.motion.list;
                 let list = Style {
-                    // In the flow, under the bar: the scrolling page or window grows with the
-                    // open list, so every option can be scrolled to. An out-of-flow list was
-                    // clipped at the scroll area's edge (a dropdown near the bottom showed one row).
                     // Never wholly clear: a fade that gets no frames still shows its options.
                     opacity: (p < 1.0).then_some(faded(p)),
                     margin: (p < 1.0).then(|| Edges {
@@ -843,12 +889,43 @@ impl Draw<'_> {
                     blocks_hits: true,
                     ..column(2.0)
                 };
-                self.block(list, None, &items)
+                if let Some(id) = popup {
+                    // A zero-height anchor at the bar's edge. The gap is part of the inset,
+                    // so opening a list never adds any height to the filter row.
+                    let (top, bottom) = if self.presses.filter_above {
+                        (None, Some(4.0))
+                    } else {
+                        (Some(4.0), None)
+                    };
+                    let panel = Style {
+                        inset: Some([top, Some(0.0), bottom, Some(0.0)]),
+                        max_height: Some(Length::Px(FILTER_HEIGHT)),
+                        scroll_y: true,
+                        ..list
+                    };
+                    let anchor = Style {
+                        height: Some(Length::Px(0.0)),
+                        ..column(0.0)
+                    };
+                    self.named(panel, id, &items)
+                        .and_then(|list| self.block(anchor, None, &[list]))
+                } else {
+                    // Experiments and modal choices can be at the bottom of a scrolling
+                    // pane. Leave them in flow so the pane can scroll to every option.
+                    self.block(list, None, &items)
+                }
             } else {
                 None
             };
-            let children: Vec<Child> = bar.into_iter().chain(list).collect();
-            self.block(column(4.0), None, &children)
+            let mut children: Vec<Child> = bar.into_iter().chain(list).collect();
+            if popup.is_some() && self.presses.filter_above {
+                children.reverse();
+            }
+            self.block(
+                column(if popup.is_some() { 0.0 } else { 4.0 }),
+                None,
+                &children,
+            )
         }
     }
 
@@ -1433,7 +1510,10 @@ mod tests {
         let dropdown = Node::Dropdown {
             label: "No override".into(),
             open: true,
-            toggle: Press::FilterMenu,
+            toggle: Press::Window {
+                plugin: "experiments".into(),
+                action: "variant".into(),
+            },
             options: options
                 .iter()
                 .map(|o| button(o, Press::Filter(crate::ui::plugins_page::Filter::On)))
@@ -1480,34 +1560,63 @@ mod tests {
     }
 
     #[test]
-    fn an_open_dropdown_is_drawn_after_what_is_below_it() {
-        let nodes = vec![
-            Node::Columns(vec![Node::Dropdown {
-                label: "Show All".into(),
-                open: true,
-                toggle: Press::FilterMenu,
-                options: vec![button(
-                    "Show Enabled",
-                    Press::Filter(crate::ui::plugins_page::Filter::On),
-                )],
-            }]),
-            Node::Text("a card".into()),
-        ];
-        let builders = elements::BUILDERS;
-        let mut presses = Presses::default();
-        elements::take();
-        let mut draw = Draw {
-            builders: &builders,
-            switches: &switches::SWITCHES,
-            presses: &mut presses,
-            input: None,
-            motion: Motion::default(),
-        };
-        // SAFETY: the stand-ins.
-        unsafe { draw.page(&nodes) };
-        let drawn = texts(&elements::take());
-        let at = |text: &str| drawn.iter().position(|t| t == text).expect(text);
-        assert!(at("a card") < at("Show Enabled"), "{drawn:?}");
+    fn a_filter_near_the_bottom_opens_up_when_it_fits() {
+        assert!(opens_above(500.0, Some(720.0)));
+        assert!(opens_above(500.0, None));
+        assert!(!opens_above(500.0, Some(1080.0)));
+        assert!(!opens_above(180.0, None));
+    }
+
+    #[test]
+    fn plugin_filters_float_above_the_cards_without_taking_row_height() {
+        for (toggle, above) in [(Press::FilterMenu, false), (Press::TagMenu, true)] {
+            let nodes = vec![
+                Node::Columns(vec![Node::Dropdown {
+                    label: "Show All".into(),
+                    open: true,
+                    toggle,
+                    options: vec![button(
+                        "Show Enabled",
+                        Press::Filter(crate::ui::plugins_page::Filter::On),
+                    )],
+                }]),
+                Node::Text("a card".into()),
+            ];
+            let builders = elements::BUILDERS;
+            let mut presses = Presses {
+                filter_above: above,
+                ..Presses::default()
+            };
+            elements::take_looks();
+            elements::take();
+            let mut draw = Draw {
+                builders: &builders,
+                switches: &switches::SWITCHES,
+                presses: &mut presses,
+                input: None,
+                motion: Motion::default(),
+            };
+            // SAFETY: the stand-ins.
+            unsafe { draw.page(&nodes) };
+            let drawn = texts(&elements::take());
+            let at = |text: &str| drawn.iter().position(|t| t == text).expect(text);
+            assert!(at("a card") < at("Show Enabled"), "{drawn:?}");
+            let looks = elements::take_looks();
+            let mut panels = looks
+                .iter()
+                .filter(|l| l.layout.position == crate::hooks::element::ABSOLUTE);
+            let panel = &panels.next().expect("floating list").layout;
+            let inset = if above { panel.bottom } else { panel.top };
+            assert_eq!(inset, (crate::hooks::element::PIXELS, 4.0));
+            assert_eq!(panel.left, (crate::hooks::element::PIXELS, 0.0));
+            assert_eq!(panel.right, panel.left);
+            assert!(panels.next().is_none());
+            assert!(
+                looks
+                    .iter()
+                    .any(|l| l.layout.height == (crate::hooks::element::PIXELS, 0.0))
+            );
+        }
     }
 
     #[test]
