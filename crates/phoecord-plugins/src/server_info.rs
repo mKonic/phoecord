@@ -193,10 +193,9 @@ fn send_lookup(
     );
     d.set("presences", Val::Bool(false));
     d.set("nonce", Val::Str(nonce.clone()));
-    let mut frame = Val::map();
-    frame.set("op", Val::Int(8));
-    frame.set("d", d);
-    host.emit_send(8, frame);
+    // `emit_send` takes the op's `d`; the proxy frames it (a whole frame here went out as the `d`
+    // of another, and Discord closed the session).
+    host.emit_send(8, d);
     if st.pending.len() >= MAX_PENDING
         && let Some(oldest) = st
             .pending
@@ -986,12 +985,12 @@ mod tests {
         assert_eq!(h.sent.len(), 1);
         let (op, frame) = &h.sent[0];
         assert_eq!(*op, 8);
-        assert_eq!(frame.str_at(&["d", "guild_id"]), Some("77"));
+        assert_eq!(frame.str_at(&["guild_id"]), Some("77"));
         assert_eq!(
-            frame.at(&["d", "user_ids"]),
+            frame.at(&["user_ids"]),
             Some(&j(r#"["11","12","31","21"]"#))
         );
-        let nonce = frame.str_at(&["d", "nonce"]).unwrap().to_string();
+        let nonce = frame.str_at(&["nonce"]).unwrap().to_string();
         // The client's own chunks pass untouched.
         assert!(matches!(
             dispatch(
@@ -1160,8 +1159,8 @@ Ignored Users: <@31>"
         // One op 8: the owner first, then the relationships.
         assert_eq!(h.sent.len(), 1);
         let frame = &h.sent[0].1;
-        assert_eq!(frame.at(&["d", "user_ids"]), Some(&j(r#"["5","11","21"]"#)));
-        let nonce = frame.str_at(&["d", "nonce"]).unwrap().to_string();
+        assert_eq!(frame.at(&["user_ids"]), Some(&j(r#"["5","11","21"]"#)));
+        let nonce = frame.str_at(&["nonce"]).unwrap().to_string();
         let chunk = format!(
             r#"{{"op":0,"t":"GUILD_MEMBERS_CHUNK","d":{{"nonce":"{nonce}","chunk_count":1,"members":[
                 {{"user":{{"id":"5","username":"boss","global_name":"The Boss"}}}},
@@ -1209,7 +1208,7 @@ Ignored Users: <@31>"
         let m = tab(&mut h, TAB_FRIENDS);
         assert_eq!(texts(&m), ["Loading..."]);
         assert_eq!(m.buttons[1].tone, ButtonTone::Primary);
-        let nonce = h.sent[0].1.str_at(&["d", "nonce"]).unwrap().to_string();
+        let nonce = h.sent[0].1.str_at(&["nonce"]).unwrap().to_string();
         let chunk = format!(
             r#"{{"op":0,"t":"GUILD_MEMBERS_CHUNK","d":{{"nonce":"{nonce}","chunk_count":1,"members":[
                 {{"user":{{"id":"12","username":"two"}}}},{{"user":{{"id":"11","username":"one"}}}}]}}}}"#
@@ -1245,7 +1244,7 @@ Ignored Users: <@31>"
         let p = ServerInfo::new();
         let mut h = server_77();
         click(&p, &mut h, 77);
-        let nonce = h.sent[0].1.str_at(&["d", "nonce"]).unwrap().to_string();
+        let nonce = h.sent[0].1.str_at(&["nonce"]).unwrap().to_string();
         ui(
             &p,
             &mut h,
