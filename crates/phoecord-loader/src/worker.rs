@@ -2269,6 +2269,43 @@ pub fn start_linux_settings(log: &Logger, s: LinuxSettings) {
     }
 }
 
+/// The user or channel menu of a grow-mode build on Linux, as `entry::grow_target` on Windows: the
+/// grow its builder calls (`<menu>_menu_push`), the pass it hands its finished Vec to
+/// (`<menu>_menu_rows`) and its anchor. `found` reads a structural name as an absolute address.
+#[cfg(target_os = "linux")]
+fn grow_target(
+    kind: phoecord_core::MenuKind,
+    ids: crate::hooks::context_menu::IdSource,
+    anchor_id: Option<&'static str>,
+    found: &dyn Fn(&str) -> Option<Result<usize, String>>,
+) -> Result<crate::hooks::context_menu::MenuTarget, String> {
+    use crate::hooks::context_menu::{Anchor, Grow, MenuTarget};
+    use phoecord_core::MenuKind;
+    let name = kind.name();
+    let get = |what: &str| match found(&format!("{name}_menu_{what}")) {
+        Some(Ok(at)) => Ok(at),
+        Some(Err(e)) => Err(format!("no {what}: {e}")),
+        None => Err(format!("no {what}: not located")),
+    };
+    let anchor = match kind {
+        MenuKind::User => Anchor::Ids(crate::ui::context_menu::USER_GROW_ANCHORS),
+        MenuKind::Channel => Anchor::Vtable(get("anchor")?),
+        _ => return Err("no grow-mode anchor for this menu".into()),
+    };
+    Ok(MenuTarget {
+        kind,
+        push: get("push")?,
+        after_anchor: 0,
+        anchor_id,
+        ids,
+        hide: None,
+        grows: Some(Grow {
+            pass: Some(get("rows")?),
+            anchor,
+        }),
+    })
+}
+
 /// The context menus on Linux (3.4.4): plugin entries in the client's message, user and channel
 /// menus, prepared into `set` with the other UI hooks (the message menu's build call is
 /// redirected at once, as on Windows). Its entries and clicks go to the proxy. The server menu
@@ -2291,15 +2328,32 @@ pub fn prepare_linux_menus(
         ));
         return None;
     };
-    // A build whose builders inline `Vec<MenuItem>::push` (2.0.101652): its push names are the
-    // client's grow, not a helper to detour; that hook is Windows-only yet (task 2.4.34).
-    if crate::structural::layouts().is_some_and(|l| l.menu_push_grows.as_ref().ok() == Some(&true))
-    {
-        log.log("context menu: off (the menu builders inline their push; Windows-only yet)");
-        return None;
+    // A build whose builders inline `Vec<MenuItem>::push` (2.0.101652, task 2.4.34): the push
+    // names are the client's grow, and PhoeCord's records go into the finished Vecs.
+    let grows = crate::structural::layouts()
+        .is_some_and(|l| l.menu_push_grows.as_ref().ok() == Some(&true));
+    if grows {
+        log.log("context menu: the menu builders inline their push; PhoeCord's entries go into the built menus");
     }
+    let found = |name: &str| {
+        crate::structural::current()
+            .and_then(|s| s.rva(name))
+            .map(|r| r.map(|rva| base + rva as usize))
+    };
     let mut targets = Vec::new();
     match scan.message_menu() {
+        Ok(f) if grows => targets.push(MenuTarget {
+            kind: MenuKind::Message,
+            push: base + f.rva as usize,
+            after_anchor: 0,
+            anchor_id: Some(layout::MESSAGE_ANCHOR_ID),
+            ids: IdSource::BuildCall(base + f.target.build_call_rva as usize),
+            hide: None,
+            grows: Some(context_menu::Grow {
+                pass: None,
+                anchor: context_menu::Anchor::Ids(&[layout::MESSAGE_ANCHOR_ID]),
+            }),
+        }),
         Ok(f) => targets.push(MenuTarget {
             kind: MenuKind::Message,
             push: base + f.rva as usize,
@@ -2333,11 +2387,6 @@ pub fn prepare_linux_menus(
             // Discord 2.0.x's server menu: PhoeCord's entries in one submenu, clicks through the
             // menu's id dispatcher (2.4.33), as on Windows.
             (MenuKind::Server, closure) => {
-                let found = |name| {
-                    crate::structural::current()
-                        .and_then(|s| s.rva(name))
-                        .map(|r| r.map(|rva| base + rva as usize))
-                };
                 match (found("server_menu_dispatch"), found("server_menu_submenu")) {
                     (Some(Ok(entry)), Some(Ok(submenu))) => IdSource::Dispatcher {
                         entry,
@@ -2369,6 +2418,14 @@ pub fn prepare_linux_menus(
             IdSource::BuilderArgs(_) => Some(layout::USER_SECTION_ANCHOR_ID),
             _ => None,
         };
+        // Grow mode: the user and channel menus get their records at their rows pass.
+        if grows && kind != MenuKind::Server {
+            match grow_target(kind, ids, anchor_id, &found) {
+                Ok(t) => targets.push(t),
+                Err(e) => log.log(&format!("context menu: {} menu off ({e})", kind.name())),
+            }
+            continue;
+        }
         match scan.context_menu(kind) {
             Ok(f) => targets.push(MenuTarget {
                 kind,
