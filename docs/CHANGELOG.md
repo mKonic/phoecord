@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: PhoeCord's settings section (PhoeCord, Plugins, Themes, Backup & Restore) and its pages show in Discord Phoenix's settings again on Stable 2.0.101652 (#873). Several locators read that build wrong: the section's render takes `(sret, u16, &captures)` with the page state, window and context in the captures (new `settings captures` layout, read by the Linux render entry); the sidebar's push hands the growth `additional` and alignment before the entry size; the separator copy and `Switch::description`'s old value go through libc's `memcpy` in the GOT and a register copy. `phoecord sigs` finds 114 of 126 targets there, up from 98.
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
