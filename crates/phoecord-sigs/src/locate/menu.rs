@@ -8,7 +8,7 @@ use crate::image::Image;
 
 use crate::{
     Found,
-    index::{Index, Op, Reg, Step, Value},
+    index::{Index, Isa, Op, Reg, Step, Value},
 };
 #[cfg(desktop_locators)]
 use crate::{
@@ -903,10 +903,13 @@ fn inlined_push(ix: &Index<'_>, steps: &[Step], grow: usize) -> Option<u64> {
         .filter(|(_, step)| step.op == Op::Call(grow))
         .filter_map(|(at, _)| {
             let after = &steps[at + 1..];
-            let copy = after
-                .iter()
-                .take(REACH)
-                .position(|next| matches!(next.op, Op::Call(callee) if ix.is_block_copy(callee)))?;
+            // Linux x86-64 calls libc's `memcpy` through its GOT slot (Stable 2.0.101652), which
+            // the index leaves unresolved: there the copy is that unresolved call.
+            let linux = ix.isa == (Isa::X86_64 { win64: false });
+            let copy = after.iter().take(REACH).position(|next| match next.op {
+                Op::Call(callee) => ix.is_block_copy(callee),
+                _ => linux && flow::calls(next),
+            })?;
             after[..copy].iter().rev().find_map(|next| match next.op {
                 Op::Imm { reg, value } if reg == len && ITEM.contains(&value) => Some(value),
                 _ => None,
