@@ -20,6 +20,12 @@
 //!    host's `send_dev_tools_message`): the same "on every new document, before the page's own
 //!    scripts" as WebView2's `AddScriptToExecuteOnDocumentCreated`. The client's own handler runs
 //!    first.
+//! 4. The browser's page is Discord's (`https://discord.com/`) and an embed is an iframe of
+//!    another site, which Chromium runs in a process of its own: a DevTools target of its own,
+//!    which a script added to the page never reaches. So the browser also gets
+//!    `Target.setAutoAttach` (paused until told, flat sessions) and a DevTools message observer;
+//!    on each `Target.attachedToTarget` the scripts are added in that session, it auto-attaches
+//!    in turn (an iframe in the iframe), and `Runtime.runIfWaitingForDebugger` lets it go on.
 //!
 //! The scripts are the ones [`super::frame_scripts::wanted`] makes, each running only in its own
 //! origin and path. Nothing is hooked when no plugin that is on declares a frame script.
@@ -56,6 +62,10 @@ pub const LIFE_SPAN_ON_AFTER_CREATED: usize = BASE_SIZE + 3 * 8;
 pub const BROWSER_GET_HOST: usize = BASE_SIZE + 8;
 /// `cef_browser_host_t::send_dev_tools_message`, its 27th function.
 pub const HOST_SEND_DEV_TOOLS_MESSAGE: usize = BASE_SIZE + 26 * 8;
+/// `cef_browser_host_t::add_dev_tools_message_observer`, its 29th function.
+pub const HOST_ADD_DEV_TOOLS_MESSAGE_OBSERVER: usize = BASE_SIZE + 28 * 8;
+/// Bytes of `cef_dev_tools_message_observer_t`: its base and five functions.
+pub const OBSERVER_SIZE: usize = BASE_SIZE + 5 * 8;
 
 /// Whether `path`, as `dlopen` got it, names CEF's library.
 pub fn is_libcef(path: &str) -> bool {
@@ -68,15 +78,74 @@ pub fn has_slot(size: usize, slot: usize) -> bool {
     size >= slot + 8 && size < 0x10_000
 }
 
-/// The DevTools message that adds `script` to every new document of a browser, and to the one
-/// already there.
-pub fn add_script_message(id: u32, script: &Ready) -> String {
-    serde_json::json!({
-        "id": id,
-        "method": "Page.addScriptToEvaluateOnNewDocument",
-        "params": { "source": script.text, "runImmediately": true },
-    })
-    .to_string()
+/// One DevTools message, in `session` (a flat session of an attached target) or the browser's.
+pub fn dev_tools_message(
+    id: u32,
+    method: &str,
+    params: serde_json::Value,
+    session: Option<&str>,
+) -> String {
+    let mut m = serde_json::json!({ "id": id, "method": method, "params": params });
+    if let Some(sid) = session {
+        m["sessionId"] = sid.into();
+    }
+    m.to_string()
+}
+
+/// What a target gets, in order: each script, for every new document and the one already there;
+/// auto-attaching to the targets it starts (paused, flat sessions); and, for an attached target
+/// (`session`), the go-ahead it waits for.
+pub fn target_messages(
+    scripts: &[String],
+    session: Option<&str>,
+    mut next_id: impl FnMut() -> u32,
+) -> Vec<String> {
+    let mut out: Vec<String> = scripts
+        .iter()
+        .map(|source| {
+            dev_tools_message(
+                next_id(),
+                "Page.addScriptToEvaluateOnNewDocument",
+                serde_json::json!({ "source": source, "runImmediately": true }),
+                session,
+            )
+        })
+        .collect();
+    out.push(dev_tools_message(
+        next_id(),
+        "Target.setAutoAttach",
+        serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
+        session,
+    ));
+    if session.is_some() {
+        out.push(dev_tools_message(
+            next_id(),
+            "Runtime.runIfWaitingForDebugger",
+            serde_json::json!({}),
+            session,
+        ));
+    }
+    out
+}
+
+/// The session id of the target a DevTools `message` says was attached
+/// (`Target.attachedToTarget`), and its type. Other messages, some over a megabyte, are not
+/// parsed.
+pub fn attached_target(message: &[u8]) -> Option<(String, String)> {
+    const EVENT: &[u8] = b"Target.attachedToTarget";
+    if !message.windows(EVENT.len()).any(|w| w == EVENT) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(message).ok()?;
+    if v["method"] != "Target.attachedToTarget" {
+        return None;
+    }
+    let sid = v["params"]["sessionId"].as_str()?.to_string();
+    let kind = v["params"]["targetInfo"]["type"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Some((sid, kind))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -86,18 +155,20 @@ pub use imp::install;
 mod imp {
     use super::{
         BASE_ADD_REF, BASE_RELEASE, BROWSER_GET_HOST, CLIENT_GET_LIFE_SPAN_HANDLER, CREATE,
-        HOST_SEND_DEV_TOOLS_MESSAGE, LIFE_SPAN_ON_AFTER_CREATED, Ready, add_script_message,
-        has_slot, is_libcef,
+        HOST_ADD_DEV_TOOLS_MESSAGE_OBSERVER, HOST_SEND_DEV_TOOLS_MESSAGE,
+        LIFE_SPAN_ON_AFTER_CREATED, OBSERVER_SIZE, Ready, attached_target, has_slot, is_libcef,
+        target_messages,
     };
     use crate::hook::HookSet;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     type Log = Box<dyn Fn(&str) + Send + Sync>;
 
     struct State {
-        messages: Vec<String>,
+        /// The scripts' text, as the pages get them.
+        scripts: Vec<String>,
         log: Log,
         /// The detours, kept alive for the process's life.
         hooks: Mutex<Vec<HookSet>>,
@@ -136,6 +207,7 @@ mod imp {
     type AfterCreatedFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
     type SendFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int;
     type RefFn = unsafe extern "C" fn(*mut c_void);
+    type GetObserverFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
 
     /// `cef_string_utf16_t`.
     #[repr(C)]
@@ -157,13 +229,8 @@ mod imp {
         if ready.is_empty() {
             return false;
         }
-        let messages = ready
-            .iter()
-            .enumerate()
-            .map(|(i, r)| add_script_message(0x5043_0000 + i as u32, r))
-            .collect();
         let state = State {
-            messages,
+            scripts: ready.iter().map(|r| r.text.clone()).collect(),
             log: Box::new(log_fn),
             hooks: Mutex::new(Vec::new()),
         };
@@ -257,7 +324,7 @@ mod imp {
                 log(&format!(
                     "frame scripts (CEF): libcef.so hooked ({found} browser create export(s)); \
                      {} script(s) for every browser",
-                    STATE.get().map_or(0, |s| s.messages.len())
+                    STATE.get().map_or(0, |s| s.scripts.len())
                 ));
                 keep(set);
             }
@@ -447,46 +514,196 @@ mod imp {
         unsafe { call_ref(browser, BASE_RELEASE) };
     }
 
+    static NEXT_ID: AtomicU32 = AtomicU32::new(0x5043_0000);
+    static ATTACHED: AtomicUsize = AtomicUsize::new(0);
+
+    fn next_id() -> u32 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// `cef_dev_tools_message_observer_t`, PhoeCord's: one for every browser, never freed.
+    #[repr(C)]
+    struct Observer {
+        size: usize,
+        add_ref: unsafe extern "C" fn(*mut c_void),
+        release: unsafe extern "C" fn(*mut c_void) -> c_int,
+        has_one_ref: unsafe extern "C" fn(*mut c_void) -> c_int,
+        has_at_least_one_ref: unsafe extern "C" fn(*mut c_void) -> c_int,
+        on_dev_tools_message:
+            unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> c_int,
+        on_dev_tools_method_result:
+            unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int, *const c_void, usize),
+        on_dev_tools_event:
+            unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, *const c_void, usize),
+        on_dev_tools_agent_attached: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        on_dev_tools_agent_detached: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    }
+
+    unsafe extern "C" fn no_ref(_: *mut c_void) {}
+    unsafe extern "C" fn not_last(_: *mut c_void) -> c_int {
+        0
+    }
+    unsafe extern "C" fn held(_: *mut c_void) -> c_int {
+        1
+    }
+    unsafe extern "C" fn no_result(
+        _: *mut c_void,
+        browser: *mut c_void,
+        _: c_int,
+        _: c_int,
+        _: *const c_void,
+        _: usize,
+    ) {
+        // SAFETY: the callee releases its struct arguments.
+        unsafe { release_arg(browser) };
+    }
+    unsafe extern "C" fn no_event(
+        _: *mut c_void,
+        browser: *mut c_void,
+        _: *const c_void,
+        _: *const c_void,
+        _: usize,
+    ) {
+        // SAFETY: as above.
+        unsafe { release_arg(browser) };
+    }
+    unsafe extern "C" fn no_agent(_: *mut c_void, browser: *mut c_void) {
+        // SAFETY: as above.
+        unsafe { release_arg(browser) };
+    }
+
+    /// # Safety
+    /// `p` is null or a struct argument CEF passed with a reference for the callee.
+    unsafe fn release_arg(p: *mut c_void) {
+        if !p.is_null() {
+            // SAFETY: forwarded.
+            unsafe { call_ref(p, BASE_RELEASE) };
+        }
+    }
+
+    static OBSERVER: Observer = Observer {
+        size: OBSERVER_SIZE,
+        add_ref: no_ref,
+        release: not_last,
+        has_one_ref: not_last,
+        has_at_least_one_ref: held,
+        on_dev_tools_message,
+        on_dev_tools_method_result: no_result,
+        on_dev_tools_event: no_event,
+        on_dev_tools_agent_attached: no_agent,
+        on_dev_tools_agent_detached: no_agent,
+    };
+
+    /// The browser's host, with a reference the caller releases.
+    ///
+    /// # Safety
+    /// `browser` is live.
+    unsafe fn host_of(browser: *mut c_void) -> Option<*mut c_void> {
+        // SAFETY: forwarded.
+        let get_host = unsafe { slot(browser, BROWSER_GET_HOST) }?;
+        // SAFETY: the browser's own function; it returns a new reference.
+        let host = unsafe { std::mem::transmute::<usize, GetFn>(*get_host)(browser) };
+        (!host.is_null()).then_some(host)
+    }
+
+    /// Sends `messages` through `host`; how many went.
+    ///
+    /// # Safety
+    /// `host` is live; on CEF's UI thread.
+    unsafe fn send_all(host: *mut c_void, messages: &[String]) -> Option<usize> {
+        // SAFETY: forwarded.
+        let send = unsafe { slot(host, HOST_SEND_DEV_TOOLS_MESSAGE) }?;
+        let mut sent = 0;
+        for m in messages {
+            // SAFETY: the host's own function, with a UTF-8 JSON message.
+            let ok = unsafe {
+                std::mem::transmute::<usize, SendFn>(*send)(host, m.as_ptr().cast(), m.len())
+            };
+            if ok != 0 {
+                sent += 1;
+            }
+        }
+        Some(sent)
+    }
+
+    unsafe extern "C" fn on_dev_tools_message(
+        _: *mut c_void,
+        browser: *mut c_void,
+        message: *const c_void,
+        size: usize,
+    ) -> c_int {
+        let _ = std::panic::catch_unwind(|| {
+            if browser.is_null() || message.is_null() {
+                return;
+            }
+            // SAFETY: CEF hands `size` bytes, valid for this call.
+            let bytes = unsafe { std::slice::from_raw_parts(message.cast::<u8>(), size) };
+            let Some((sid, kind)) = attached_target(bytes) else {
+                return;
+            };
+            let Some(state) = STATE.get() else { return };
+            // Workers have no Page domain: only the go-ahead.
+            let scripts: &[String] = if kind == "iframe" || kind == "page" {
+                &state.scripts
+            } else {
+                &[]
+            };
+            let messages = target_messages(scripts, Some(&sid), next_id);
+            // SAFETY: `browser` is live for this call; on CEF's UI thread.
+            unsafe {
+                if let Some(host) = host_of(browser) {
+                    let sent = send_all(host, &messages).unwrap_or(0);
+                    if ATTACHED.fetch_add(1, Ordering::Relaxed) < 16 {
+                        log(&format!(
+                            "frame scripts (CEF): an {kind} target attached; {sent} of {} \
+                             message(s) sent to it",
+                            messages.len()
+                        ));
+                    }
+                    call_ref(host, BASE_RELEASE);
+                }
+            }
+        });
+        // SAFETY: the callee releases its struct arguments.
+        unsafe { release_arg(browser) };
+        // Handled: the observer has no use for the per-kind callbacks.
+        1
+    }
+
     /// # Safety
     /// The caller holds a reference to `browser`; on CEF's UI thread.
     unsafe fn add_scripts(browser: *mut c_void) {
         let Some(state) = STATE.get() else { return };
         // SAFETY: `browser` is live.
-        let Some(get_host) = (unsafe { slot(browser, BROWSER_GET_HOST) }) else {
-            log("frame scripts (CEF): the browser has no get_host slot");
+        let Some(host) = (unsafe { host_of(browser) }) else {
+            log("frame scripts (CEF): the browser has no host");
             return;
         };
-        // SAFETY: the browser's own function; it returns a new reference.
-        let host = unsafe { std::mem::transmute::<usize, GetFn>(*get_host)(browser) };
-        if host.is_null() {
-            return;
-        }
         // SAFETY: `host` is live (we hold its reference).
-        match unsafe { slot(host, HOST_SEND_DEV_TOOLS_MESSAGE) } {
-            Some(send) => {
-                let mut sent = 0;
-                for m in &state.messages {
-                    // SAFETY: the host's own function, with a UTF-8 JSON message.
-                    let ok = unsafe {
-                        std::mem::transmute::<usize, SendFn>(*send)(
-                            host,
-                            m.as_ptr().cast(),
-                            m.len(),
-                        )
-                    };
-                    if ok != 0 {
-                        sent += 1;
-                    }
+        unsafe {
+            match slot(host, HOST_ADD_DEV_TOOLS_MESSAGE_OBSERVER) {
+                Some(add) => {
+                    // The registration keeps the observer on; it is never released, so it stays
+                    // for the browser's life.
+                    let _registration = std::mem::transmute::<usize, GetObserverFn>(*add)(
+                        host,
+                        std::ptr::from_ref(&OBSERVER).cast_mut().cast(),
+                    );
                 }
-                log(&format!(
-                    "frame scripts (CEF): {sent} of {} script(s) added to a new browser",
-                    state.messages.len()
-                ));
+                None => log("frame scripts (CEF): the browser host has no observer slot"),
             }
-            None => log("frame scripts (CEF): the browser host has no send_dev_tools_message slot"),
+            let messages = target_messages(&state.scripts, None, next_id);
+            match send_all(host, &messages) {
+                Some(sent) => log(&format!(
+                    "frame scripts (CEF): {sent} of {} message(s) sent to a new browser",
+                    messages.len()
+                )),
+                None => {
+                    log("frame scripts (CEF): the browser host has no send_dev_tools_message slot")
+                }
+            }
+            call_ref(host, BASE_RELEASE);
         }
-        // SAFETY: ours, from `get_host`.
-        unsafe { call_ref(host, BASE_RELEASE) };
     }
 }
 
@@ -517,16 +734,49 @@ mod tests {
     }
 
     #[test]
-    fn the_message_adds_the_script_to_new_documents() {
-        let r = Ready {
-            plugin: "better_youtube_embeds".into(),
-            origin: "https://www.youtube.com".into(),
-            text: "console.log(\"a\\nb\")".into(),
-        };
-        let v: serde_json::Value = serde_json::from_str(&add_script_message(7, &r)).unwrap();
-        assert_eq!(v["id"], 7);
-        assert_eq!(v["method"], "Page.addScriptToEvaluateOnNewDocument");
-        assert_eq!(v["params"]["source"], r.text);
-        assert_eq!(v["params"]["runImmediately"], true);
+    fn a_target_gets_the_scripts_then_auto_attach_then_the_go_ahead() {
+        let mut id = 0;
+        let scripts = ["console.log(\"a\\nb\")".to_string()];
+        let parse = |m: &String| serde_json::from_str::<serde_json::Value>(m).unwrap();
+        let top: Vec<_> = target_messages(&scripts, None, || {
+            id += 1;
+            id
+        })
+        .iter()
+        .map(parse)
+        .collect();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0]["method"], "Page.addScriptToEvaluateOnNewDocument");
+        assert_eq!(top[0]["params"]["source"], scripts[0]);
+        assert_eq!(top[0]["params"]["runImmediately"], true);
+        assert_eq!(top[1]["method"], "Target.setAutoAttach");
+        assert_eq!(top[1]["params"]["waitForDebuggerOnStart"], true);
+        assert_eq!(top[1]["params"]["flatten"], true);
+        assert!(top[0].get("sessionId").is_none());
+        assert_eq!(
+            (top[0]["id"].as_u64(), top[1]["id"].as_u64()),
+            (Some(1), Some(2))
+        );
+        let child: Vec<_> = target_messages(&scripts, Some("S1"), || 9)
+            .iter()
+            .map(parse)
+            .collect();
+        assert_eq!(child.len(), 3);
+        assert!(child.iter().all(|m| m["sessionId"] == "S1"));
+        assert_eq!(child[2]["method"], "Runtime.runIfWaitingForDebugger");
+        // A worker gets only the auto-attach and the go-ahead.
+        assert_eq!(target_messages(&[], Some("W"), || 1).len(), 2);
+    }
+
+    #[test]
+    fn only_an_attached_target_event_is_read() {
+        let event = br#"{"method":"Target.attachedToTarget","params":{"sessionId":"AB12","targetInfo":{"targetId":"T","type":"iframe","url":"https://www.youtube.com/embed/x"},"waitingForDebugger":true}}"#;
+        assert_eq!(
+            attached_target(event),
+            Some(("AB12".to_string(), "iframe".to_string()))
+        );
+        assert_eq!(attached_target(br#"{"id":3,"result":{}}"#), None);
+        let other = br#"{"method":"Target.detachedFromTarget","params":{"note":"Target.attachedToTarget"}}"#;
+        assert_eq!(attached_target(other), None);
     }
 }
