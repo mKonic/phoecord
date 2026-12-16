@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- CustomRPC (`/phoecord rpc`) and MusicRichPresence: the presence they send again when their activity changes went out as `{"op":3,"d":{"op":3,"d":…}}`, since `Owned::resend` handed `Host::emit_send` a whole frame and the proxy frames the payload once more. Discord closed the session for it and the client reconnected with a full `READY`. `resend` now gives the presence itself.
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
