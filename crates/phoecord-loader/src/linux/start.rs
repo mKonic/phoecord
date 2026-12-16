@@ -4,7 +4,7 @@
 //! `LD_PRELOAD` is inherited: the shell running Phoenix's `Discord` script, Phoenix itself, and
 //! every program Phoenix starts (a browser for a link, `xdg-open`, a crash reporter, its web view
 //! host) all load the shared object. Only the client's own executable gets the loader, and not
-//! when it runs as Phoenix's web view host ([`CEF_HOST_ARG`]); in any other process the
+//! when it runs as Phoenix's web view host or a probe ([`NOT_CLIENT_ARGS`]); in any other process the
 //! constructor returns at once and the library just sits there. The variable is left set, so a
 //! Phoenix that restarts itself comes back with the loader, as on Windows through
 //! `phoecord launch` (`crate::choice::ENV_LAUNCHER`).
@@ -47,6 +47,26 @@ pub fn is_client_exe(file_name: &str) -> bool {
 /// draws none of the client.
 pub const CEF_HOST_ARG: &str = "--webview-cef-host";
 
+/// The other ways Phoenix starts its own executable for something else than the client: a probe
+/// of GStreamer's Vulkan support at every start (`/proc/self/exe --gst-vulkan-probe`, live
+/// 2.0.101652, which got the whole loader for its fraction of a second), and the probes of the
+/// web view host and its helper (from the executable's strings). Each one is matched as the
+/// argument itself or with `=value` after it.
+pub const NOT_CLIENT_ARGS: [&str; 4] = [
+    CEF_HOST_ARG,
+    "--gst-vulkan-probe",
+    "--discord-host-probe",
+    "--discord-helper-probe",
+];
+
+/// Whether `arg` is one of [`NOT_CLIENT_ARGS`].
+fn is_not_client_arg(arg: &str) -> bool {
+    NOT_CLIENT_ARGS.iter().any(|a| {
+        arg.strip_prefix(a)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
 /// The decision, from the executable's file name, the process's arguments and its environment.
 pub fn decide(
     exe_name: Option<&str>,
@@ -69,8 +89,8 @@ pub fn decide(
     {
         return Start::StayOut("a helper process of the client");
     }
-    if args.iter().any(|a| a == CEF_HOST_ARG) {
-        return Start::StayOut("the client's web view host");
+    if args.iter().any(|a| is_not_client_arg(a)) {
+        return Start::StayOut("the client's web view host or one of its probes");
     }
     Start::Run {
         gate_only: gate_only_value(get(ENV_GATE_ONLY).as_deref()),
@@ -114,11 +134,21 @@ mod tests {
             decide(Some("discord-phoenix"), &helper, &none),
             Start::StayOut("a helper process of the client")
         );
-        let cef = ["discord-phoenix".to_string(), CEF_HOST_ARG.to_string()];
-        assert_eq!(
-            decide(Some("discord-phoenix"), &cef, &none),
-            Start::StayOut("the client's web view host")
-        );
+        for arg in [
+            CEF_HOST_ARG,
+            "--gst-vulkan-probe",
+            "--discord-host-probe=3",
+            "--discord-helper-probe=/tmp/x",
+        ] {
+            let probe = ["/proc/self/exe".to_string(), arg.to_string()];
+            assert_eq!(
+                decide(Some("discord-phoenix"), &probe, &none),
+                Start::StayOut("the client's web view host or one of its probes"),
+                "{arg}"
+            );
+        }
+        assert!(!is_not_client_arg("--webview-cef-hostess"));
+        assert!(!is_not_client_arg("--proxy-server=http://127.0.0.1:1"));
     }
 
     #[test]
