@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- Phoenix settings: the two filters on the Plugins page open over the plugin cards instead of pushing them down. The Experiments page and modal choices still scroll with their options.
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
