@@ -84,15 +84,13 @@ fn the_avatars_status_byte_is_found_on_the_given_builds() {
 /// (0.1.0.2498 has the walk but no inline push it calls) a miss is printed and skipped.
 #[test]
 fn the_mention_avatars_targets_are_found_on_the_given_builds() {
-    let Some(paths) = std::env::var_os("PHOECORD_PHOENIX_EXE") else {
-        eprintln!("PHOECORD_PHOENIX_EXE is not set: nothing to check");
-        return;
-    };
-    for path in std::env::split_paths(&paths) {
+    let builds = ["PHOECORD_PHOENIX_EXE", "PHOECORD_PHOENIX_ELF"].map(std::env::var_os);
+    for path in builds.iter().flatten().flat_map(std::env::split_paths) {
         let name = path.display().to_string();
         let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
         let parsed = BinaryFile::parse(&name, &data).unwrap_or_else(|e| panic!("{e}"));
-        let ix = Index::new(parsed.image(), Isa::X86_64 { win64: true });
+        let isa = parsed.desktop_isa().expect("desktop Phoenix build");
+        let ix = Index::new(parsed.image(), isa);
         let stable = name.contains("phoenix-2.0.");
         let found = match phoecord_sigs::locate::mention_avatars::mention_avatars(&ix) {
             Ok(found) => found,

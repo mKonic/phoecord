@@ -52,18 +52,22 @@ pub fn avatar_item(user: u64) -> [u8; ITEM] {
     item
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub use install::{Fns, attach, prepare};
+#[cfg(all(native_hooks, target_arch = "x86_64"))]
+pub use install::{Fns, attach, installed, prepare, prepare_configured};
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(native_hooks, target_arch = "x86_64"))]
 mod install {
     use super::{ITEM, avatar_item, user_of};
     use crate::hook::{HookError, HookSet};
     use crate::hooks::ProcessMemory;
+    #[cfg(windows)]
     use crate::hooks::abi::Memory;
-    use crate::hooks::gateway_send::{put_string, read_frame};
+    use crate::hooks::client_string::{put_string, read_frame};
     use crate::hooks::guard::{Breaker, LogFn};
-    use phoecord_plugins::mention_avatars::Avatars;
+    use crate::log::Logger;
+    use phoecord_plugins::mention_avatars::{Avatars, shared_avatars};
+    use phoecord_sigs::locate::mention_avatars::MentionAvatars;
+    use phoecord_transport::config::{Config, Paths};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
@@ -99,6 +103,76 @@ mod install {
     /// A buffer with the alignment the client's values have.
     #[repr(C, align(16))]
     struct Buf([u8; ITEM]);
+
+    /// Add both hooks to the caller's set. Linux installs them alongside the other UI hooks.
+    /// Call [`installed`] only after the set has been installed successfully.
+    ///
+    /// # Safety
+    /// `scan` must describe the running client mapped at `base`.
+    pub unsafe fn prepare_configured(
+        log: &Logger,
+        set: &mut HookSet,
+        scan: &crate::found::Scan<'_>,
+        base: usize,
+    ) -> Option<MentionAvatars> {
+        let id = super::ID;
+        if crate::hooks::skip::skipped(id)
+            || !Config::load(&Paths::resolve().config).is_ok_and(|cfg| super::wanted(&cfg))
+        {
+            return None;
+        }
+        let m = match scan.structural.map(|s| &s.targets.mention_avatars) {
+            Some(Ok(m)) => *m,
+            Some(Err(e)) => {
+                log.log(&format!("{id}: off ({e})"));
+                return None;
+            }
+            None => {
+                log.log(&format!("{id}: off (no structural locators on this build)"));
+                return None;
+            }
+        };
+        let allocator = match scan.allocator() {
+            Ok(found) => found,
+            Err(e) => {
+                log.log(&format!("{id}: off (no allocator: {e})"));
+                return None;
+            }
+        };
+        let fns = Fns {
+            inline: base + m.inline_push,
+            allocator: (
+                base + allocator.rva as usize,
+                base + allocator.target.dealloc_rva as usize,
+            ),
+        };
+        let hook_log: LogFn = Arc::new(|line| Logger::from_env().log(line));
+        if !attach(fns, shared_avatars(), hook_log) {
+            return None;
+        }
+        let before = set.len();
+        // SAFETY: the structural locator identified both entries and checked their arguments;
+        // `attach` has the matching inline push and allocator in this image.
+        if let Err(e) = unsafe { prepare(set, base + m.run_push, base + m.emoji_url) } {
+            let _ = set.roll_back(before);
+            log.log(&format!("{id}: not installed ({e})"));
+            return None;
+        }
+        Some(m)
+    }
+
+    /// Report success only after both hooks went in.
+    pub fn installed(log: &Logger, m: MentionAvatars) {
+        shared_avatars().mark_hooked();
+        log.log(&format!(
+            "{}: patched (run push {:#x}, {} user runs, inline push {:#x}, emoji URL {:#x})",
+            super::ID,
+            m.run_push,
+            m.user_runs,
+            m.inline_push,
+            m.emoji_url
+        ));
+    }
 
     /// Gives the detours what they need. The first call wins; returns whether this was it.
     pub fn attach(fns: Fns, model: Arc<Avatars>, log: LogFn) -> bool {
