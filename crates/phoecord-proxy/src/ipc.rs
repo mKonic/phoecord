@@ -405,6 +405,7 @@ pub fn serve_connection<R: BufRead, W: Write>(
                 );
                 break end;
             }
+            Msg::AvatarsSub => break serve_avatars(&mut writer, GATE_TICK),
             Msg::ProfileGet { id, user } => {
                 let (url, body) = crate::profile_cache::get(user).unzip();
                 if let Err(e) = reply_to(&mut writer, &Msg::ProfileData { id, url, body }) {
@@ -421,6 +422,7 @@ pub fn serve_connection<R: BufRead, W: Write>(
             | Msg::MenuShowValue { .. }
             | Msg::MenuGatePush { .. }
             | Msg::LoggerPush { .. }
+            | Msg::AvatarsPush { .. }
             | Msg::ProfileData { .. }
             | Msg::MessageCommands { .. } => {
                 break "dropped: a reply sent to the proxy".to_string();
@@ -510,6 +512,17 @@ fn serve_gate<W: Write>(
         }
         if menu_gate::wait_changed(seen, tick) != seen {
             std::thread::sleep(GATE_DEBOUNCE);
+        }
+    }
+}
+
+/// An empty push is a keep-alive: a dead loader drops its subscription on the next write.
+fn serve_avatars(writer: &mut impl Write, tick: Duration) -> String {
+    let feed = phoecord_plugins::mention_avatars::shared_avatars().subscribe();
+    loop {
+        let users = feed.updates.recv_timeout(tick).unwrap_or_default();
+        if let Err(e) = reply_to(writer, &Msg::AvatarsPush { users }) {
+            return format!("avatars push: write failed: {e}");
         }
     }
 }
@@ -932,6 +945,22 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn mention_avatars_subscription_ends_when_the_loader_leaves() {
+        let sub = ipc::encode_line(&Msg::AvatarsSub).unwrap();
+        assert_eq!(ipc::decode_line(&sub).unwrap(), Msg::AvatarsSub);
+        let mut writer = Limited {
+            left: 1,
+            lines: Vec::new(),
+        };
+        let end = serve_avatars(&mut writer, Duration::ZERO);
+        assert!(end.contains("write failed"));
+        assert_eq!(
+            ipc::decode_line(&writer.lines).unwrap(),
+            Msg::AvatarsPush { users: Vec::new() }
+        );
     }
 
     #[test]

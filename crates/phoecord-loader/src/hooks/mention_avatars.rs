@@ -164,6 +164,9 @@ mod install {
     /// Report success only after both hooks went in.
     pub fn installed(log: &Logger, m: MentionAvatars) {
         shared_avatars().mark_hooked();
+        if crate::worker::in_process().is_none() {
+            super::history::start(log);
+        }
         log.log(&format!(
             "{}: patched (run push {:#x}, {} user runs, inline push {:#x}, emoji URL {:#x})",
             super::ID,
@@ -294,6 +297,9 @@ mod install {
         );
     }
 }
+
+#[cfg(all(native_hooks, target_arch = "x86_64"))]
+mod history;
 
 #[cfg(test)]
 mod tests {

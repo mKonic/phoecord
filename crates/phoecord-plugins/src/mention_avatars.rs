@@ -13,11 +13,10 @@
 //! members, profiles). It reads them and changes nothing; a user it has not seen gets Discord's
 //! default avatar for their id. Nobody is asked about anything.
 //!
-//! It runs where the loader's detours are: in the client's process. On an in-process launch the
-//! engine there sees the gateway and REST; on a proxy launch the loader's read-only observer
-//! (`OBSERVER_PLUGINS`) sees the gateway's dispatches only, so a user known only from a channel's
-//! loaded history (REST) keeps the default avatar. The proxy's own copy notes nothing, as no
-//! detour runs in its process.
+//! In-process, the plugin sees the gateway and REST. On a proxy launch the loader's
+//! observer sees only the gateway. While its hooks are active, the loader also subscribes
+//! to the proxy's stream of user ids and avatar hashes from message history. The proxy
+//! forwards neither message contents nor user records and keeps no extra user cache.
 //!
 //! No settings (`[plugins.mention_avatars]`, off by default). Vencord's `showAtSymbol` is not
 //! ported. Read when the client starts: turning it on or off needs a client restart. Found on
@@ -27,7 +26,8 @@ use crate::bounded::Bounded;
 use crate::state::dispatch_data;
 use phoecord_core::{Event, EventKind, Host, Manifest, Plugin, Val, Verdict};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub const PLUGIN_ID: &str = "mention_avatars";
 /// The CDN the client loads avatars from.
@@ -59,6 +59,15 @@ const DISPATCHES: &[&str] = &[
     "USER_UPDATE",
 ];
 
+/// Only mentions from a channel history response. `None` means the avatar was cleared.
+type Batch = Vec<(u64, Option<String>)>;
+
+/// One loader subscription. Dropping it releases its queue even if no further pages arrive.
+pub struct History {
+    _sender: Arc<SyncSender<Batch>>,
+    pub updates: Receiver<Batch>,
+}
+
 /// The avatars of the users the client was told about, and the mentions drawn with one.
 #[derive(Default)]
 pub struct Avatars {
@@ -67,6 +76,7 @@ pub struct Avatars {
     /// The ids the loader pushed as an inline avatar: only their URLs are swapped.
     shown: Mutex<Option<Bounded<u64, ()>>>,
     hooked: AtomicBool,
+    history: Mutex<Vec<Weak<SyncSender<Batch>>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -74,6 +84,53 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Avatars {
+    /// Subscribe before the client opens a channel. A slow or disconnected loader must never
+    /// stall a history request. Lost updates just leave the normal default avatar in place.
+    pub fn subscribe(&self) -> History {
+        let (sender, updates) = sync_channel(8);
+        let sender = Arc::new(sender);
+        let mut listeners = lock(&self.history);
+        listeners.retain(|s| s.strong_count() != 0);
+        listeners.push(Arc::downgrade(&sender));
+        History {
+            _sender: sender,
+            updates,
+        }
+    }
+
+    fn relay_mentions(&self, messages: &Val) {
+        let listeners: Vec<_> = lock(&self.history)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        if listeners.is_empty() {
+            return;
+        }
+        // Only the `mentions` arrays, not authors, names, attachments or message text.
+        let mut users = std::collections::HashMap::new();
+        for message in messages.as_list() {
+            let Some(mentions) = message.get("mentions") else {
+                continue;
+            };
+            for user in mentions.as_list() {
+                let Some(id) = user_id(user) else { continue };
+                let hash = match user.get("avatar") {
+                    Some(Val::Str(hash)) if is_hash(hash) => Some(hash.clone()),
+                    Some(Val::Null) => None,
+                    _ => continue,
+                };
+                users.insert(id, hash);
+            }
+        }
+        // One tuple is at most 60 bytes as JSON. Keep each push under the 64 KiB IPC limit.
+        let updates: Batch = users.into_iter().collect();
+        for batch in updates.chunks(512) {
+            for listener in &listeners {
+                let _ = listener.try_send(batch.to_vec());
+            }
+        }
+    }
+
     /// Notes `id`'s avatar, `None` for none. A hash that is not one is not noted.
     pub fn learn(&self, id: u64, hash: Option<&str>) {
         if hash.is_some_and(|h| !is_hash(h)) {
@@ -253,7 +310,17 @@ impl Plugin for MentionAvatars {
 
     fn on_event(&self, _: &mut dyn Host, event: Event<'_>) -> Verdict {
         if !self.avatars.hooked() {
-            // Nothing draws a mention's avatar in this process.
+            if let Event::RestResponse {
+                method: "GET",
+                route,
+                status: 200..=299,
+                body,
+            } = event
+                && route.trim_end_matches('/').ends_with("/messages")
+                && phoecord_core::route::message_route_channel(route).is_some()
+            {
+                self.avatars.relay_mentions(body);
+            }
             return Verdict::Pass;
         }
         match event {
@@ -392,6 +459,47 @@ mod tests {
             method: "POST",
             route: "/channels/1/messages"
         }));
+    }
+
+    #[test]
+    fn proxy_relays_only_valid_mentions_from_successful_history() {
+        let avatars = Arc::new(Avatars::default());
+        let plugin = MentionAvatars::with(avatars.clone());
+        let a = avatars.subscribe();
+        let b = avatars.subscribe();
+        let mut body = j(&format!(
+            r#"[{{"author":{{"id":"1","username":"a","avatar":"{HASH}"}},
+            "mentions":[{{"id":"2","username":"b","avatar":"a_{HASH}"}},
+                         {{"id":"3","username":"c","avatar":null}},
+                         {{"id":"4","username":"d","avatar":"bad"}}]}}]"#
+        ));
+        let original = body.clone();
+        for (status, route) in [
+            (403, "/channels/5/messages"),
+            (200, "/guilds/5/members"),
+            (200, "/channels/5/messages"),
+        ] {
+            assert_eq!(
+                plugin.on_event(
+                    &mut Rec::default(),
+                    Event::RestResponse {
+                        method: "GET",
+                        route,
+                        status,
+                        body: &mut body,
+                    }
+                ),
+                Verdict::Pass
+            );
+        }
+        for feed in [a, b] {
+            let mut got = feed.updates.try_recv().unwrap();
+            got.sort();
+            assert_eq!(got, [(2, Some(format!("a_{HASH}"))), (3, None)]);
+            assert!(feed.updates.try_recv().is_err());
+        }
+        assert_eq!(body, original);
+        assert_eq!(avatars.hash(2), None, "no second user cache in the proxy");
     }
 
     #[test]

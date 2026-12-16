@@ -20,6 +20,8 @@
 //! | `menu.items` | proxy → loader | `id`, `items` ([`MenuItem`]: `plugin`, `entry`, `label`) |
 //! | `plugins.get` | loader → proxy | `id` |
 //! | `modal.poll` | loader → proxy | `id`; the proxy answers when it has something, or after a while |
+//! | `avatars.sub` | loader → proxy | subscribe to the avatar hashes of users mentioned in channel history |
+//! | `avatars.push` | proxy → loader | `users`: pairs of user id and nullable avatar hash; empty for keep-alive |
 //! | `profile.get` | loader → proxy | `id`, `user` |
 //! | `profile.data` | proxy → loader | `id`, `url?`, `body?` (JSON text) |
 //! | `modal.op` | proxy → loader | `id`, `op?` ([`ModalOp`]: a plugin's window opened or closed) |
@@ -187,6 +189,12 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         online: Option<u64>,
     },
+    /// The loader is drawing MentionAvatars but sees only gateway dispatches.
+    #[serde(rename = "avatars.sub")]
+    AvatarsSub,
+    /// No message text or user records, just ids and validated hashes from history.
+    #[serde(rename = "avatars.push")]
+    AvatarsPush { users: Vec<(u64, Option<String>)> },
     /// Ask for the profile answer of a user the client got: on the proxy transport only the
     /// proxy sees it, and the loader's profile sections are made from it.
     #[serde(rename = "profile.get")]
