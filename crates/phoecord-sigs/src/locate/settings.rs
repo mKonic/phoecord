@@ -269,6 +269,19 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
 pub struct Section {
     pub func: usize,
     pub page_offset: usize,
+    /// Where the render finds `self`, the window and the context when it takes them in one
+    /// captures struct (Linux 2.0.101652) instead of as arguments.
+    pub captures: Option<RenderCaptures>,
+}
+
+/// The words of the settings render's captures struct, by their offsets in it: Linux 2.0.101652
+/// renders `(sret, u16, &captures)`, the captures holding `self`, a `&dyn` callback, the
+/// `&mut Window` and the `&mut Context` (whose first word is the `&mut App`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RenderCaptures {
+    pub this: usize,
+    pub window: usize,
+    pub cx: usize,
 }
 
 /// The one function that loads both the Privacy and Notifications pages'
@@ -297,32 +310,59 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
     // 2.0.100825 Linux spills `self` and reloads it before the read.
     let steps = func.flat_steps();
     let head = &steps[..steps.len().min(HEAD)];
-    let page_offset = page_byte(ix, head, this).or_else(|| {
-        // Linux 2.0.101652 takes a `u16` second and `self` behind the third argument: the
-        // render's state is the first word of the struct it points at (`mov r12, [rdx]`).
-        let outer = ix.isa.slot_arg(1)?;
-        let mut inner = None;
-        flow::follow(ix.isa, head, outer, |step, holds| {
-            if let Op::Load {
-                reg,
-                base,
-                offset: 0,
-                size: 8,
-            } = step.op
-                && inner.is_none()
-                && holds(base)
-            {
-                inner = Some((step.at, reg));
-            }
+    if let Some(page_offset) = page_byte(ix, head, this) {
+        return Ok(Section {
+            func: func.start,
+            page_offset,
+            captures: None,
         });
-        let (at, reg) = inner?;
-        let after = head.iter().position(|step| step.at == at)? + 1;
-        page_byte(ix, &head[after..], reg)
+    }
+    // Linux 2.0.101652 takes a `u16` second and its captures third: the render's state is the
+    // captures' first word (`mov r12, [rbx]` after `mov rbx, rdx`).
+    let outer = ix.isa.slot_arg(1).ok_or("no third argument register")?;
+    let mut loads = Vec::new();
+    flow::follow(ix.isa, head, outer, |step, holds| {
+        if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+        } = step.op
+            && holds(base)
+        {
+            loads.push((step.at, reg, offset));
+        }
     });
-    let page_offset = page_offset.ok_or("settings section active page load not found")?;
+    let after = |at: usize| head.iter().position(|step| step.at == at).map(|i| i + 1);
+    let (page_offset, this) = loads
+        .iter()
+        .find_map(|&(at, reg, offset)| Some((page_byte(ix, &head[after(at)?..], reg)?, offset)))
+        .ok_or("settings section active page load not found")?;
+    // The context is the capture whose own first word is read next (the `&mut App`,
+    // `mov r14, [r13]`); the window is the word before it.
+    let cx = loads
+        .iter()
+        .find_map(|&(at, reg, offset)| {
+            let next = head.get(after(at)?)?;
+            matches!(next.op, Op::Load { base, offset: 0, size: 8, .. } if base == reg)
+                .then_some(offset)
+        })
+        .ok_or("settings render captures: no context read")?;
+    let window = cx - 8;
+    if !loads.iter().any(|&(_, _, offset)| offset == window) || this == cx || this == window {
+        return Err(format!(
+            "settings render captures: no window before the context at {cx:#x}"
+        ));
+    }
+    let word = |offset: isize| usize::try_from(offset).map_err(|err| err.to_string());
     Ok(Section {
         func: func.start,
         page_offset,
+        captures: Some(RenderCaptures {
+            this: word(this)?,
+            window: word(window)?,
+            cx: word(cx)?,
+        }),
     })
 }
 
