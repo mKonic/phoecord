@@ -506,9 +506,9 @@ pub unsafe fn prepare(
     let mut grows = false;
     let mut passes: Vec<usize> = Vec::new();
     for t in targets {
-        if t.grows.is_some() && !cfg!(windows) {
+        if t.grows.is_some() && cfg!(target_os = "macos") {
             log(&format!(
-                "context menus: the {} menu's builder inlines its push; that hook is Windows-only yet",
+                "context menus: the {} menu's builder inlines its push; that hook has no arm64 entries yet",
                 t.kind.name()
             ));
             continue;
