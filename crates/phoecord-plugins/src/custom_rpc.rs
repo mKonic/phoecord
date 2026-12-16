@@ -429,11 +429,11 @@ impl CustomRpc {
         st.assets.clear();
         st.owned.current = build(host, &mut st);
         let shown = st.owned.current.is_some();
-        let Some(frame) = st.owned.resend() else {
+        let Some(presence) = st.owned.resend() else {
             return host.t("custom_rpc-no-presence", &[]);
         };
         drop(st);
-        host.emit_send(presence::PRESENCE, frame);
+        host.emit_send(presence::PRESENCE, presence);
         host.t(
             if shown {
                 "custom_rpc-shown"
@@ -574,7 +574,10 @@ mod tests {
             p.command().run(&mut h, &Args { options: vec![] }),
             "Custom Rich Presence updated."
         );
-        let (_, mut again) = h.sent.pop().unwrap();
+        let (_, sent) = h.sent.pop().unwrap();
+        // `emit_send` takes the update's `d`; the proxy frames it.
+        assert!(sent.at(&["op"]).is_none(), "a frame queued as a payload");
+        let mut again = presence::update_frame(sent);
         p.on_event(
             &mut h,
             Event::Send {

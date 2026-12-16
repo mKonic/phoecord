@@ -558,9 +558,9 @@ impl MusicRichPresence {
         st.polling = host.schedule(POLL_MS, TAG).is_ok();
         if next != st.owned.current {
             st.owned.current = next;
-            if let Some(frame) = st.owned.resend() {
+            if let Some(presence) = st.owned.resend() {
                 drop(st);
-                host.emit_send(presence::PRESENCE, frame);
+                host.emit_send(presence::PRESENCE, presence);
             }
         }
     }
@@ -669,10 +669,13 @@ mod tests {
         );
     }
 
-    /// The presence the plugin sent, after it passed the plugin chain (as the proxy does).
+    /// The presence the plugin sent, framed and passed through the plugin chain (as the proxy
+    /// does: `emit_send` takes the update's `d`).
     fn sent_through(p: &MusicRichPresence, h: &mut Rec) -> Val {
-        let (op, mut frame) = h.sent.pop().expect("a presence was sent");
+        let (op, sent) = h.sent.pop().expect("a presence was sent");
         assert_eq!(op, 3);
+        assert!(sent.at(&["op"]).is_none(), "a frame queued as a payload");
+        let mut frame = crate::presence::update_frame(sent);
         p.on_event(
             h,
             Event::Send {

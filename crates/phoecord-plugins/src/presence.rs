@@ -120,10 +120,10 @@ impl Owned {
         }
     }
 
-    /// The presence update to send now that `current` changed, or `None` before the client has
-    /// sent a presence.
+    /// The presence to send again now that `current` changed (the update's `d`: `emit_send`
+    /// frames it as op 3 itself), or `None` before the client has sent a presence.
     pub fn resend(&self) -> Option<Val> {
-        self.base.clone().map(update_frame)
+        self.base.clone()
     }
 }
 
@@ -259,7 +259,10 @@ mod tests {
         assert!(own.apply(&mut p));
         assert_eq!(p.at(&["activities"]).unwrap().as_list().len(), 2);
         // The resent presence passes again: still one copy, base without it.
-        let mut again = own.resend().unwrap();
+        // `emit_send` frames the payload itself: a frame here would go out as `d` of another.
+        let resent = own.resend().unwrap();
+        assert!(resent.at(&["op"]).is_none());
+        let mut again = update_frame(resent);
         assert!(own.apply(presence_mut(&mut again).unwrap()));
         assert_eq!(again.at(&["d", "activities"]).unwrap().as_list().len(), 2);
         assert_eq!(
