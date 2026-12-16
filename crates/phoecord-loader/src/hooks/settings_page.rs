@@ -151,6 +151,10 @@ fn page_of(mem: &dyn Memory, this: usize, byte_at: usize) -> Option<u8> {
 
 struct State {
     page_byte: usize,
+    /// Where `self`, the window and the context are in the render's captures, when the render
+    /// takes them so (Linux 2.0.101652, `phoecord_sigs`' `settings_render_captures`).
+    #[cfg_attr(windows, allow(dead_code))]
+    captures: Option<phoecord_sigs::locate::settings::RenderCaptures>,
     log: LogFn,
     breaker: Breaker,
     page: Page,
@@ -192,8 +196,19 @@ pub unsafe fn prepare(
     page: Page,
     log: LogFn,
 ) -> Result<(), HookError> {
+    let captures = crate::structural::layouts()
+        .and_then(|layouts| layouts.settings_render_captures.as_ref().ok().copied())
+        .flatten();
+    #[cfg(windows)]
+    if captures.is_some() {
+        return Err(HookError::Detour(
+            "the settings render takes its captures struct; the Windows entry passes arguments"
+                .into(),
+        ));
+    }
     let state = State {
         page_byte,
+        captures,
         log,
         breaker: Breaker::new("settings_page"),
         page,
@@ -291,7 +306,20 @@ unsafe extern "C-unwind" fn entry(
             sret, this, third, fourth, window, cx,
         )
     };
-    on_entry(sret, this, window, cx);
+    // Linux 2.0.101652 renders `(sret, u16, &captures)`: `self`, the window and the context
+    // are words of the captures.
+    match STATE.get().and_then(|state| state.captures) {
+        Some(at) => {
+            let mem = ProcessMemory;
+            let word = |offset: usize| third.checked_add(offset).and_then(|at| mem.word(at));
+            if let (Some(this), Some(window), Some(cx)) =
+                (word(at.this), word(at.window), word(at.cx))
+            {
+                on_entry(sret, this, window, cx);
+            }
+        }
+        None => on_entry(sret, this, window, cx),
+    }
     out
 }
 
