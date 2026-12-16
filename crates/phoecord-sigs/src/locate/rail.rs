@@ -63,7 +63,12 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
             "Home is drawn by {home:#x} and folders by {folder:#x}"
         ));
     }
-    let callers = ix.func(home)?.callers().len();
+    let entry = ix.func(home)?;
+    // The loader forwards eight words. Linux Stable 2.0.101652 already uses both stack slots.
+    if matches!(ix.isa, Isa::X86_64 { win64: false }) {
+        crate::locate::passes_on(ix, &entry)?;
+    }
+    let callers = entry.callers().len();
     if !ENTRY_CALLERS.contains(&callers) {
         return Err(format!(
             "the server list entries have {callers} callers, not {ENTRY_CALLERS:?}"
