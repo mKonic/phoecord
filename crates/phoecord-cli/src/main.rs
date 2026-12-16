@@ -948,8 +948,8 @@ async fn run(
     proxy.shared.set_language_flag(lang_flag);
     phoecord_plugins::register_strings(&proxy.shared.strings);
     // On the proxy transport the client's menus run plugins here, so this process opens links,
-    // writes the clipboard, saves files and plays videos for them (on Windows; elsewhere the
-    // text is shown as a notification).
+    // writes the clipboard, saves files and plays videos for them (a text the clipboard does not
+    // take is shown as a notification).
     phoecord_loader::shell::register_outside();
     if !ca_known_trusted && let Some(w) = ca_warning(&proxy.ca.ca_pem_path, l10n) {
         eprintln!("{w}");
