@@ -51,12 +51,13 @@ fn constructor() {
         .as_deref()
         .and_then(std::path::Path::file_name)
         .and_then(|n| n.to_str());
-    let start::Start::Run {
-        gate_only,
-        launched,
-    } = start::decide(name, &args(), |k| std::env::var(k).ok())
-    else {
-        return;
+    let (gate_only, launched) = match start::decide(name, &args(), |k| std::env::var(k).ok()) {
+        start::Start::Run {
+            gate_only,
+            launched,
+        } => (gate_only, launched),
+        start::Start::CefHost => return cef_host(),
+        start::Start::StayOut(_) => return,
     };
     let _ = STARTED.set(Instant::now());
     // Linux Phoenix has no access screen: gate-only does not apply, the start is a full one.
@@ -66,6 +67,32 @@ fn constructor() {
         .spawn(move || {
             let _ = std::panic::catch_unwind(|| worker(gate_only, launched));
         });
+}
+
+/// Phoenix's web view host: the plugins' frame scripts in CEF's browsers, nothing else. In the
+/// constructor, before the host loads CEF.
+fn cef_host() {
+    use crate::hooks::{cef_scripts, frame_scripts};
+    let Some((ready, refused)) = frame_scripts::configured() else {
+        return;
+    };
+    if ready.is_empty() {
+        return;
+    }
+    let log = Logger::from_env();
+    log.log(&format!(
+        "phoecord-loader {} in the web view host: frame scripts of {}",
+        env!("CARGO_PKG_VERSION"),
+        ready
+            .iter()
+            .map(|r| r.plugin.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    for why in refused {
+        log.log(&format!("frame scripts: refused ({why})"));
+    }
+    cef_scripts::install(&ready, move |line| log.log(line));
 }
 
 /// What the worker tells the proxy.

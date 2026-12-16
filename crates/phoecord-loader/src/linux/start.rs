@@ -3,11 +3,11 @@
 //!
 //! `LD_PRELOAD` is inherited: the shell running Phoenix's `Discord` script, Phoenix itself, and
 //! every program Phoenix starts (a browser for a link, `xdg-open`, a crash reporter, its web view
-//! host) all load the shared object. Only the client's own executable gets the loader, and not
-//! when it runs as Phoenix's web view host or a probe ([`NOT_CLIENT_ARGS`]); in any other process the
-//! constructor returns at once and the library just sits there. The variable is left set, so a
-//! Phoenix that restarts itself comes back with the loader, as on Windows through
-//! `phoecord launch` (`crate::choice::ENV_LAUNCHER`).
+//! host) all load the shared object. Only the client's own executable gets the loader: not when it
+//! runs as a probe ([`NOT_CLIENT_ARGS`]), and as the web view host only for the frame scripts. In
+//! any other process the constructor returns at once and the library just sits there. The
+//! variable is left set, so a Phoenix that restarts itself comes back with the loader, as on
+//! Windows through `phoecord launch` (`crate::choice::ENV_LAUNCHER`).
 //!
 //! Plain string logic over what the constructor hands in: built and tested on every OS.
 
@@ -22,6 +22,9 @@ pub const ENV_OFF: &str = "PHOECORD_LOADER";
 pub enum Start {
     /// Not the client (or turned off): nothing at all, not even a log line.
     StayOut(&'static str),
+    /// Phoenix's web view host ([`CEF_HOST_ARG`]): only the plugins' frame scripts
+    /// (`crate::hooks::cef_scripts`).
+    CefHost,
     /// The client: the early hooks, then the worker.
     Run {
         gate_only: bool,
@@ -42,8 +45,8 @@ pub fn is_client_exe(file_name: &str) -> bool {
 
 /// The argument Phoenix starts its web view host with: the client's own executable again, as a
 /// separate process that runs CEF for embeds and activities (live, 2.0.101652). It is not a
-/// Chromium helper (no `--type=`), so without this check it got the whole loader: the plugin
-/// engine, the gateway observer, the panel stack and modal hooks, and a worker, in a process that
+/// Chromium helper (no `--type=`). It gets [`Start::CefHost`], the frame scripts alone, not the
+/// client's loader: the plugin engine, hooks and worker have nothing to do in a process that
 /// draws none of the client.
 pub const CEF_HOST_ARG: &str = "--webview-cef-host";
 
@@ -89,8 +92,11 @@ pub fn decide(
     {
         return Start::StayOut("a helper process of the client");
     }
+    if args.iter().any(|a| a == CEF_HOST_ARG) {
+        return Start::CefHost;
+    }
     if args.iter().any(|a| is_not_client_arg(a)) {
-        return Start::StayOut("the client's web view host or one of its probes");
+        return Start::StayOut("one of the client's probes");
     }
     Start::Run {
         gate_only: gate_only_value(get(ENV_GATE_ONLY).as_deref()),
@@ -134,8 +140,12 @@ mod tests {
             decide(Some("discord-phoenix"), &helper, &none),
             Start::StayOut("a helper process of the client")
         );
+        let host = ["/proc/self/exe".to_string(), CEF_HOST_ARG.to_string()];
+        assert_eq!(
+            decide(Some("discord-phoenix"), &host, &none),
+            Start::CefHost
+        );
         for arg in [
-            CEF_HOST_ARG,
             "--gst-vulkan-probe",
             "--discord-host-probe=3",
             "--discord-helper-probe=/tmp/x",
@@ -143,7 +153,7 @@ mod tests {
             let probe = ["/proc/self/exe".to_string(), arg.to_string()];
             assert_eq!(
                 decide(Some("discord-phoenix"), &probe, &none),
-                Start::StayOut("the client's web view host or one of its probes"),
+                Start::StayOut("one of the client's probes"),
                 "{arg}"
             );
         }

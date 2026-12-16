@@ -1747,17 +1747,9 @@ fn install_frame_scripts(log: &Logger) -> bool {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use crate::hooks::frame_scripts;
-        use phoecord_transport::config::{Config, Paths};
-        let paths = Paths::resolve();
-        let Ok(cfg) = Config::load(&paths.config) else {
+        let Some((ready, refused)) = frame_scripts::configured() else {
             return false;
         };
-        let manifests: Vec<phoecord_core::Manifest> = phoecord_plugins::builtin()
-            .iter()
-            .filter(|p| !p.manifest().frames.is_empty())
-            .map(|p| p.manifest().clone())
-            .collect();
-        let (ready, refused) = frame_scripts::wanted(&cfg, &manifests);
         for why in refused {
             log.log(&format!("frame_scripts: refused ({why})"));
         }
