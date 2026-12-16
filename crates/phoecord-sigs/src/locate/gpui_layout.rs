@@ -337,15 +337,25 @@ fn field_dropped(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
         let Op::Call(callee) = step.op else {
             return None;
         };
-        let set = steps[..at]
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, before)| before.writes & (1 << arg0) != 0)?;
-        let Op::Offset { reg, base, offset } = set.1.op else {
+        let last_write = |reg: Reg, before: usize| {
+            steps[..before]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, step)| step.writes & (1 << reg) != 0)
+        };
+        let mut set = last_write(arg0, at)?;
+        // Linux 2.0.101652 keeps the field's address in another register first
+        // (`lea r12, [rsi + off]; mov rdi, r12`).
+        if let Op::Move { dst, src } = set.1.op
+            && dst == arg0
+        {
+            set = last_write(src, set.0)?;
+        }
+        let Op::Offset { base, offset, .. } = set.1.op else {
             return None;
         };
-        (reg == arg0 && offset > 0 && off_stack(ix, &regs[set.0], base) && tests_tag(callee))
+        (offset > 0 && off_stack(ix, &regs[set.0], base) && tests_tag(callee))
             .then(|| usize::try_from(offset).ok())?
     })
 }
