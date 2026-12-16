@@ -6,7 +6,11 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ### Added
 
-- Linux x86-64: MentionAvatars now draws an avatar before user mentions in messages. Enable `mention_avatars` and restart Phoenix. On the proxy transport, users known only from message history get Discord's default avatar.
+- Linux x86-64: MentionAvatars now draws an avatar before user mentions in messages. Enable `mention_avatars` and restart Phoenix.
+
+### Fixed
+
+- MentionAvatars on the proxy transport: mentions in channel history can now show the user's own avatar even when no gateway event has supplied it. The proxy forwards only the mentioned user's id and avatar hash to the loader.
 
 ## [1.2.0] - 2026-12-16
 
