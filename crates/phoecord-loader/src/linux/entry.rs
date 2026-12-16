@@ -344,7 +344,15 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize) -> bool 
     } else {
         crate::worker::prepare_linux_menus(log, &mut set, scan, base)
     };
-    if views.is_empty() && theme.is_none() && settings.is_none() && menus.is_none() {
+    // SAFETY: `scan` and `base` come from this process's running ELF image.
+    let mentions =
+        unsafe { crate::hooks::mention_avatars::prepare_configured(log, &mut set, scan, base) };
+    if views.is_empty()
+        && theme.is_none()
+        && settings.is_none()
+        && menus.is_none()
+        && mentions.is_none()
+    {
         return false;
     }
     let started = Instant::now();
@@ -363,6 +371,9 @@ fn install_ui(log: &Logger, scan: &crate::found::Scan<'_>, base: usize) -> bool 
                 "hooks: installed in {} ms with the other threads held",
                 started.elapsed().as_millis()
             ));
+            if let Some(m) = mentions {
+                crate::hooks::mention_avatars::installed(log, m);
+            }
             if !views.is_empty() {
                 log.log(&format!("view wrap: on ({})", views.join(", ")));
             }

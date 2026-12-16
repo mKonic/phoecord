@@ -2729,27 +2729,6 @@ fn install_mention_avatars(
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use crate::hooks::mention_avatars;
-        use phoecord_plugins::mention_avatars::shared_avatars;
-        use phoecord_transport::config::{Config, Paths};
-        let id = mention_avatars::ID;
-        let paths = Paths::resolve();
-        if !paths.config.is_file() {
-            return false;
-        }
-        if !Config::load(&paths.config).is_ok_and(|cfg| mention_avatars::wanted(&cfg)) {
-            return false;
-        }
-        let Some(found) = structural().map(|s| &s.targets.mention_avatars) else {
-            log.log(&format!("{id}: off (no structural locators on this build)"));
-            return false;
-        };
-        let m = match found {
-            Ok(m) => *m,
-            Err(e) => {
-                log.log(&format!("{id}: off ({e})"));
-                return false;
-            }
-        };
         let scan = crate::hooks::found::Scan {
             sigs,
             text,
@@ -2758,54 +2737,25 @@ fn install_mention_avatars(
             structural: structural(),
             build: v.file_version.as_deref().unwrap_or(""),
         };
-        let allocator = match scan.allocator() {
-            Ok(found) => found,
-            Err(e) => {
-                log.log(&format!("{id}: off (no allocator: {e})"));
-                return false;
-            }
-        };
         // SAFETY: a null module name returns the host exe's base, mapped for the life of the
         // process.
         let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-        let fns = mention_avatars::Fns {
-            inline: base + m.inline_push,
-            allocator: (
-                base + allocator.rva as usize,
-                base + allocator.target.dealloc_rva as usize,
-            ),
-        };
-        let model = shared_avatars();
-        let hook_log: crate::hooks::guard::LogFn =
-            std::sync::Arc::new(|l: &str| Logger::from_env().log(l));
-        if !mention_avatars::attach(fns, model.clone(), hook_log) {
+        let Ok(mut set) = crate::hook::global().lock() else {
+            log.log("mention_avatars: off (hook set poisoned)");
             return false;
-        }
-        let installed = match crate::hook::global().lock() {
-            // SAFETY: `attach` has the inline push and the allocator; the run push and the emoji
-            // URL are the unique matches of the structural locator in this image, checked for
-            // their arguments.
-            Ok(mut set) => {
-                unsafe { mention_avatars::prepare(&mut set, base + m.run_push, base + m.emoji_url) }
-                    .and_then(|()| set.install_all())
-            }
-            Err(_) => {
-                log.log(&format!("{id}: off (hook set poisoned)"));
-                return false;
-            }
         };
-        match installed {
+        // SAFETY: `scan` and `base` are the running client's.
+        let Some(m) = (unsafe { mention_avatars::prepare_configured(log, &mut set, &scan, base) })
+        else {
+            return false;
+        };
+        match set.install_all() {
             Ok(()) => {
-                model.mark_hooked();
-                log.log(&format!(
-                    "{id}: patched (run push {:#x}, {} user runs, inline push {:#x}, emoji URL \
-                     {:#x})",
-                    m.run_push, m.user_runs, m.inline_push, m.emoji_url
-                ));
+                mention_avatars::installed(log, m);
                 true
             }
             Err(e) => {
-                log.log(&format!("{id}: not installed ({e})"));
+                log.log(&format!("mention_avatars: not installed ({e})"));
                 false
             }
         }
