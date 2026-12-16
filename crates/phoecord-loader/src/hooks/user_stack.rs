@@ -217,10 +217,10 @@ pub trait StackTop: Send + Sync {
     unsafe fn end(&self, slot: usize);
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub use install::{prepare, set_drawing, set_top};
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 mod install {
     use super::*;
     use crate::hook::{HookError, HookSet};
@@ -231,7 +231,9 @@ mod install {
 
     /// Windows x64: the render takes the return slot, the view's parts and `&mut App` last,
     /// five to seven arguments by build; eight words are passed on so none it reads is lost (the
-    /// spare ones are the caller's own stack, which it never looks at).
+    /// spare ones are the caller's own stack, which it never looks at). Linux x86-64 2.0.101652
+    /// takes seven integer words the same way (six registers and one stack word); the wrapper's
+    /// three are registers on both.
     type RenderFn = unsafe extern "C-unwind" fn(
         usize,
         usize,
