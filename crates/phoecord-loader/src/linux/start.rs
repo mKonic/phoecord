@@ -2,8 +2,9 @@
 //! process is the one to work in, and how.
 //!
 //! `LD_PRELOAD` is inherited: the shell running Phoenix's `Discord` script, Phoenix itself, and
-//! every program Phoenix starts (a browser for a link, `xdg-open`, a crash reporter) all load the
-//! shared object. Only the client's own executable gets the loader; in any other process the
+//! every program Phoenix starts (a browser for a link, `xdg-open`, a crash reporter, its web view
+//! host) all load the shared object. Only the client's own executable gets the loader, and not
+//! when it runs as Phoenix's web view host ([`CEF_HOST_ARG`]); in any other process the
 //! constructor returns at once and the library just sits there. The variable is left set, so a
 //! Phoenix that restarts itself comes back with the loader, as on Windows through
 //! `phoecord launch` (`crate::choice::ENV_LAUNCHER`).
@@ -39,6 +40,13 @@ pub fn is_client_exe(file_name: &str) -> bool {
     file_name == CLIENT_EXE
 }
 
+/// The argument Phoenix starts its web view host with: the client's own executable again, as a
+/// separate process that runs CEF for embeds and activities (live, 2.0.101652). It is not a
+/// Chromium helper (no `--type=`), so without this check it got the whole loader: the plugin
+/// engine, the gateway observer, the panel stack and modal hooks, and a worker, in a process that
+/// draws none of the client.
+pub const CEF_HOST_ARG: &str = "--webview-cef-host";
+
 /// The decision, from the executable's file name, the process's arguments and its environment.
 pub fn decide(
     exe_name: Option<&str>,
@@ -60,6 +68,9 @@ pub fn decide(
         .any(|a| crate::version::is_child_process(a.as_str()))
     {
         return Start::StayOut("a helper process of the client");
+    }
+    if args.iter().any(|a| a == CEF_HOST_ARG) {
+        return Start::StayOut("the client's web view host");
     }
     Start::Run {
         gate_only: gate_only_value(get(ENV_GATE_ONLY).as_deref()),
@@ -102,6 +113,11 @@ mod tests {
         assert_eq!(
             decide(Some("discord-phoenix"), &helper, &none),
             Start::StayOut("a helper process of the client")
+        );
+        let cef = ["discord-phoenix".to_string(), CEF_HOST_ARG.to_string()];
+        assert_eq!(
+            decide(Some("discord-phoenix"), &cef, &none),
+            Start::StayOut("the client's web view host")
         );
     }
 
