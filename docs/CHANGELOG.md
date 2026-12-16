@@ -4,6 +4,10 @@ All notable changes to the project ([Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- Proxy: local payloads a plugin queues with `Host::emit_dispatch` while handling a gateway dispatch it drops now reach the client. The proxy wrote nothing for a dropped frame, its locals included, while the in-process transport delivered them and `emit_dispatch` promises them after the frame being handled.
+
 ## [1.2.0] - 2026-12-16
 
 Midnight as a built-in theme, with CSS element rules for themes; PhoeCord's settings and plugin UI on macOS (Apple Silicon); Discord Stable 2.0.101652 support; MentionAvatars, IrcColors, GreetStickerPicker and NoSystemBadge; MessageLogger fixes.
